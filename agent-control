@@ -314,12 +314,8 @@ section div strong{font-variant-numeric:tabular-nums}
 article header b{font-size:18px}article code{background:#f3f5f2;padding:2px 6px;border-radius:4px}
 main>header{border-color:#ced8d1}article p{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 @media(max-width:620px){section{grid-template-columns:1fr 1fr}header{flex-wrap:wrap}}
-</style></head><body><main><header><div class="brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true">
-  <rect width="64" height="64" rx="16" fill="#103f39"/>
-  <path d="M15 47 32 15 49 47M23 32h18" stroke="#d7fa9a" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-  <circle cx="15" cy="47" r="6.5" fill="#d7fa9a"/>
-  <circle cx="49" cy="47" r="6.5" fill="#ffab72"/>
-  <circle cx="32" cy="15" r="5" fill="#d7fa9a"/>
+</style></head><body><main><header><div class="brand"><svg aria-hidden="true" width="1000" height="1000" viewBox="0 0 1000 1000" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M500 1.50744e-05C776.142 2.66277e-05 1000 223.858 1000 500C1000 776.142 776.142 1000 500 1000C499.919 1000 499.837 1000 499.756 1000V1.50744e-05C499.837 -1.88448e-05 499.919 1.5078e-05 500 1.50744e-05ZM433.075 995.544C398.446 990.911 364.925 982.75 332.916 971.405V28.595C364.925 17.2497 398.446 9.08859 433.075 4.45558V995.544ZM266.235 942.108C230.03 922.925 196.471 899.415 166.229 872.284V127.716C196.471 100.585 230.03 77.0749 266.235 57.8919V942.108ZM99.5483 799.438C37.0373 715.97 4.90903e-06 612.305 0 500C-4.90907e-06 387.694 37.0366 284.03 99.5483 200.562V799.438Z" fill="#0c0c0c"/>
 </svg><div><b>Agent Control</b><span>Git worktrees for coding agents</span></div></div><small>LOCAL / """ + ("PAUSED" if PAUSE.exists() else "ACTIVE")
     page += "</small></header><h1>Work sessions</h1><section>"
     for label, n in counts.items():

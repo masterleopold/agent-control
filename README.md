@@ -1,4 +1,4 @@
-<img src="assets/mark.svg" width="64" height="64" alt="">
+<img src="assets/mark.svg" width="64" height="64" alt="Modelina">
 
 # Agent Control
 
