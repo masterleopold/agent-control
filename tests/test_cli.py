@@ -21,7 +21,7 @@ class Sessions(unittest.TestCase):
         self.state = self.base / "state"
         self.env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
         self.env.update(HOME=str(self.base), AGENT_CONTROL_HOME=str(self.state),
-                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+                        XDG_CONFIG_HOME=str(self.base / "xdg"), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.git(self.repo, "init", "-q")
         self.git(self.repo, "config", "user.name", "Fixture")
         self.git(self.repo, "config", "user.email", "fixture@example.invalid")
@@ -114,6 +114,8 @@ class Sessions(unittest.TestCase):
         self.assertNotIn("private", text)
         self.cli("hook", data="{}", fail=True)
         page = Path(self.cli("dashboard").strip()).read_text()
+        self.assertEqual(page.count("</section>"), 1)
+        self.assertEqual(page.split("</section>")[0].count("<strong>"), 4)
         self.assertIn("demo &amp; sample", page)
         self.assertNotIn(str(self.base), page)
         self.assertNotIn("<script", page)
@@ -174,3 +176,47 @@ class Sessions(unittest.TestCase):
                                   env=self.env, capture_output=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual(original.read_text(), "untouched")
+
+    def test_hidden_index_edits_block_cleanup(self):
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            key, work = self.start()
+            self.cli("finish", key)
+            self.git(work, "update-index", flag, ".gitignore")
+            (work / ".gitignore").write_text("important")
+            self.assertIn("Index flags", self.cli("cleanup", key, fail=True))
+            self.assertEqual((work / ".gitignore").read_text(), "important")
+
+    def test_descendant_is_not_an_output_branch(self):
+        key, work = self.start()
+        (work / "file").write_text("keep")
+        self.commit(work, "file")
+        self.git(work, "branch", "agent-control/" + key + "/other")
+        self.cli("finish", key, fail=True)
+        self.assertEqual(json.loads(self.cli("status", key))["phase"], "ready")
+
+    def test_modified_install_is_retained(self):
+        command = [sys.executable, ROOT/"install.py"]
+        subprocess.run(command + ["install", "--bin", self.bin], env=self.env, check=True, capture_output=True)
+        path = self.bin / "agent-control"
+        changed = path.read_bytes() + b"# Local modification\n"
+        path.write_bytes(changed)
+        for action in ("update", "uninstall"):
+            result = subprocess.run(command + [action, "--bin", self.bin], env=self.env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(path.read_bytes(), changed)
+
+    def test_config_isolation(self):
+        config = self.base / ".gitconfig"
+        config.write_text("invalid [ config")
+        self.start()
+
+    def test_hook_refuses_oversized_input_and_redirected_log(self):
+        key, _ = self.start()
+        self.env["AGENT_CONTROL_SESSION"] = key
+        data = json.dumps(dict(hook_event_name="PreToolUse"))
+        self.cli("hook", data=data.ljust(1048577), fail=True)
+        path = self.state / "audit.jsonl"
+        path.rename(self.state / "original-log")
+        path.symlink_to(self.repo / "original")
+        self.cli("hook", data=data, fail=True)
+        self.assertEqual((self.repo / "original").read_text(), "keep")

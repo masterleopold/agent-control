@@ -1,5 +1,6 @@
 """Install, update or remove only this standalone CLI."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -12,18 +13,28 @@ args = parser.parse_args()
 target = args.bin.expanduser().absolute() / source.name
 if target.is_symlink() or target.resolve() == source:
     parser.error("Refusing to replace a link or the source")
+raw = source.read_bytes()
+marker = b"# Installed SHA256 "
+stamp = marker + hashlib.sha256(raw).hexdigest().encode() + b"\n"
+installed = raw.partition(b"\n")[0] + b"\n" + stamp + raw.partition(b"\n")[2]
 if args.action == "install":
     if target.exists():
         parser.error("Target already exists")
     target.parent.mkdir(parents=True, exist_ok=True)
 else:
-    if not target.is_file() or target.read_bytes().splitlines()[:2] != source.read_bytes().splitlines()[:2]:
+    if not target.is_file():
+        parser.error("Missing executable")
+    lines = target.read_bytes().splitlines(keepends=True)
+    if len(lines) < 3 or lines[2] != raw.splitlines(keepends=True)[1]:
         parser.error("Unrecognized executable")
+    previous = lines[0] + b"".join(lines[2:])
+    if lines[1] != marker + hashlib.sha256(previous).hexdigest().encode() + b"\n":
+        parser.error("Modified or legacy installation. Preserve it and install into a new directory.")
 if args.action == "uninstall":
     target.unlink()
 else:
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
-        f.write(source.read_bytes())
+        f.write(installed)
         os.fchmod(f.fileno(), 0o755)
     if args.action == "install":
         try:

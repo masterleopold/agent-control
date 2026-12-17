@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Agent Control standalone CLI
-"""Coordinate local coding agents in separate Git worktrees."""
+"""Agent Control · Git worktrees for coding agents."""
 import argparse
 import contextlib
 import datetime
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,8 +25,13 @@ CLIENTS = {"codex": "codex", "claude": "claude"}
 PAUSE = ROOT / "paused"
 
 
+def clean_env():
+    keep = {"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"}
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in keep}
+
+
 def git(repo, *args):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = clean_env()
     return subprocess.check_output(["git", "--no-optional-locks", "-C", str(repo),
                                     "-c", "core.fsmonitor=false", *args], env=env, timeout=60)
 
@@ -48,8 +54,18 @@ def atomic(path, text):
 
 
 @contextlib.contextmanager
+def append_file(path):
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags, 0o600), "a") as out:
+        meta = os.fstat(out.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.getuid():
+            raise ValueError("Expected an owned regular file")
+        yield out
+
+
+@contextlib.contextmanager
 def lock(path, wait=False):
-    with path.open("a") as file:
+    with append_file(path) as file:
         fcntl.flock(file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield file
 
@@ -69,7 +85,7 @@ def load(folder):
 
 def log(key, event, **fields):
     record = dict(ts=int(time.time()), session=key, event=event, **fields)
-    with (ROOT / "audit.jsonl").open("a") as out:
+    with append_file(ROOT / "audit.jsonl") as out:
         fcntl.flock(out, fcntl.LOCK_EX)
         out.write(json.dumps(record) + "\n")
         out.flush()
@@ -187,12 +203,24 @@ def run(folder, client):
         code = 130
         try:
             args = [CLIENTS[client]]
-            env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
+            env = clean_env()
             env.update(PWD=str(work), AGENT_CONTROL_SESSION=folder.name, AGENT_CONTROL_HOME=str(ROOT))
             code = subprocess.call(args, cwd=work, env=env, pass_fds=(lease.fileno(),))
             return code
         finally:
             save(folder, state, phase="ready" if code == 0 else "interrupted")
+
+
+def check_index(work):
+    for entry in git(work, "ls-files", "-v", "-z").split(b"\0"):
+        if entry and (entry[:1].islower() or entry[:1] == b"S"):
+            raise ValueError("Index flags hide changes. Review the worktree before continuing.")
+
+
+def matches_ref(work, ref, tip):
+    # Patterns can include descendants. Require the complete name and a direct ref.
+    rows = git(work, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref)
+    return f"{ref} {tip} ".encode() in rows.splitlines()
 
 
 def finish(folder):
@@ -201,24 +229,27 @@ def finish(folder):
         if state["phase"] == "finished":
             raise ValueError("Already finished")
         work = tree(folder, state)
+        check_index(work)
         tip = oid(work)
         report = inspect(folder, state)
         if report["waiting"] or report["conflicts"]:
             raise ValueError(json.dumps(report))
-        if git(work, "status", "--porcelain", "-uall"):
+        if git(work, "status", "--porcelain", "--ignore-submodules=none", "-uall"):
             raise ValueError("Commit or resolve pending changes in the worktree first")
         git(work, "merge-base", "--is-ancestor", state["base"], tip)
         git(work, "diff", "--check", state["base"], tip, "--")
         active()
         branch = None
-        if oid(work) != tip or git(work, "status", "--porcelain", "-uall"):
+        if oid(work) != tip or git(work, "status", "--porcelain", "--ignore-submodules=none", "-uall"):
             raise ValueError("Worktree changed during finish")
         if tip != state["base"]:
             branch = "agent-control/" + folder.name
             ref = "refs/heads/" + branch
             # Recover a ref created just before a crash without overwriting any ref.
-            if git(work, "for-each-ref", "--format=%(objectname)", ref).strip() != tip.encode():
-                git(work, "update-ref", ref, tip, "")
+            if not matches_ref(work, ref, tip):
+                git(work, "update-ref", "--no-deref", ref, tip, "")
+            if not matches_ref(work, ref, tip):
+                raise ValueError("Output branch could not be verified")
         save(folder, state, phase="finished", branch=branch, tip=tip)
         print(branch or "No new commits")
 
@@ -229,10 +260,11 @@ def cleanup(folder):
         if state["phase"] != "finished":
             raise ValueError("Finish first")
         work = tree(folder, state)
+        check_index(work)
         if (oid(work) != state["tip"] or git(work, "branch", "--show-current").strip()
-                or git(work, "status", "--porcelain", "--ignored", "-uall")):
+                or git(work, "status", "--porcelain", "--ignore-submodules=none", "--ignored", "-uall")):
             raise ValueError("Worktree changed or contains local files")
-        if state["branch"] and git(work, "rev-parse", "refs/heads/" + state["branch"]).strip() != state["tip"].encode():
+        if state["branch"] and not matches_ref(work, "refs/heads/" + state["branch"], state["tip"]):
             raise ValueError("Output branch changed")
         active()
         git(state["repo"], "worktree", "remove", str(work))
@@ -242,13 +274,18 @@ def cleanup(folder):
 def hook():
     key = os.environ.get("AGENT_CONTROL_SESSION", "")
     job(key)
-    data = json.loads(sys.stdin.buffer.read(1024 * 1024))
+    payload = sys.stdin.buffer.read(1024 * 1024 + 1)
+    if len(payload) > 1024 * 1024:
+        raise ValueError("Event too large")
+    data = json.loads(payload)
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object")
     event = data.get("hook_event_name")
     if event not in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
         raise ValueError("Unsupported event")
-    call = str(data.get("tool_use_id") or data.get("call_id") or "")
+    call = data.get("tool_use_id") or data.get("call_id") or ""
+    if not isinstance(call, str):
+        raise ValueError("Expected a string call ID")
     log(key, event, call=hashlib.sha256(call.encode()).hexdigest()[:24] if call else None)
 
 
@@ -256,22 +293,39 @@ def dashboard(rows):
     counts = {"Sessions":len(rows), "Running":sum(r["phase"] == "running" for r in rows),
               "Conflicts":sum(bool(r.get("conflicts")) for r in rows),
               "Finished":sum(r["phase"] == "finished" for r in rows)}
-    page = """<!doctype html><html lang="en"><meta charset="utf-8">
+    page = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>Agent Control · Sessions</title><style>
 *{box-sizing:border-box}body{margin:0;background:#f6f5ef;color:#183634;font:16px/1.55 system-ui}
-main{max-width:1100px;margin:auto;padding:5vw 4vw}header,section{display:flex;align-items:center;gap:12px}
+main{max-width:1040px;margin:auto;padding:36px 5vw 48px}header,section{display:flex;align-items:center;gap:12px}
 header{justify-content:space-between;border-bottom:2px solid;padding-bottom:16px}
 small,code{font:13px ui-monospace,monospace}header b{font-size:20px}h1{font-size:clamp(32px,5vw,54px);letter-spacing:-.05em;margin:28px 0 16px}
 section{display:grid;grid-template-columns:repeat(4,1fr)}section div{background:#e3eae2;border-radius:10px;padding:16px}
 strong{display:block;font-size:32px}article{margin-top:14px;background:white;border:1px solid #d5dfda;padding:18px;border-radius:12px;overflow-wrap:anywhere}
 article header{border-bottom:1px solid #ddd}em{font:600 14px system-ui;background:#dff2ea;padding:5px 10px;border-radius:20px}
 .warn{color:#843d10;background:#ffecd6}p{margin:10px 0 0}footer{margin:32px 0;color:#506561}
+.brand{display:flex;align-items:center;gap:12px;line-height:1.3}.brand svg{width:50px;height:50px}
+.brand span{display:block;font-size:14px;margin-top:3px;color:#506561}
+main>header small{background:#103f39;color:#d7fa9a;padding:7px 12px;border-radius:24px}
+section div:first-child{color:#d7fa9a;background:#103f39}
+section div.attention{background:#ffdfc9;color:#803a15}
+section div strong{font-variant-numeric:tabular-nums}
+article header b{font-size:18px}article code{background:#f3f5f2;padding:2px 6px;border-radius:4px}
+main>header{border-color:#ced8d1}article p{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 @media(max-width:620px){section{grid-template-columns:1fr 1fr}header{flex-wrap:wrap}}
-</style><main><header><b>Agent Control</b><small>LOCAL / """ + ("PAUSED" if PAUSE.exists() else "ACTIVE")
+</style></head><body><main><header><div class="brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true">
+  <rect width="64" height="64" rx="16" fill="#103f39"/>
+  <path d="M15 47 32 15 49 47M23 32h18" stroke="#d7fa9a" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <circle cx="15" cy="47" r="6.5" fill="#d7fa9a"/>
+  <circle cx="49" cy="47" r="6.5" fill="#ffab72"/>
+  <circle cx="32" cy="15" r="5" fill="#d7fa9a"/>
+</svg><div><b>Agent Control</b><span>Git worktrees for coding agents</span></div></div><small>LOCAL / """ + ("PAUSED" if PAUSE.exists() else "ACTIVE")
     page += "</small></header><h1>Work sessions</h1><section>"
-    page += "".join(f"<div>{label}<strong>{n}</strong></div>" for label,n in counts.items()) + "</section>"
+    for label, n in counts.items():
+        tone = "attention" if label == "Conflicts" and n else ""
+        page += f'<div class="{tone}">{label}<strong>{n}</strong></div>'
+    page += "</section>"
     for row in rows:
         warning = row.get("conflicts") or row.get("waiting") or row["phase"] in ("interrupted", "inspect")
         cls = "warn" if warning else ""
@@ -292,7 +346,7 @@ article header{border-bottom:1px solid #ddd}em{font:600 14px system-ui;backgroun
         page += "</article>"
     if not rows:
         page += "<p>No sessions yet. Use <code>agent-control start</code> inside a repository.</p>"
-    page += f"<footer>Snapshot · {datetime.datetime.now():%Y-%m-%d %H:%M:%S} local time</footer></main></html>"
+    page += f"<footer>Snapshot · {datetime.datetime.now():%Y-%m-%d %H:%M:%S} local time</footer></main></body></html>"
     atomic(ROOT / "dashboard.html", page)
     print(ROOT / "dashboard.html")
 

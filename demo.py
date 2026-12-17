@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as tmp:
     repo.mkdir()
     env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
     env.update(HOME=tmp, AGENT_CONTROL_HOME=str(root / "state"),
-               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+               XDG_CONFIG_HOME=str(root / "xdg"), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
     def run(*args):
         return subprocess.check_output(args, cwd=repo, env=env, text=True).strip()
