@@ -275,9 +275,15 @@ article header{border-bottom:1px solid #ddd}em{font:600 14px system-ui;backgroun
     for row in rows:
         warning = row.get("conflicts") or row.get("waiting") or row["phase"] in ("interrupted", "inspect")
         cls = "warn" if warning else ""
-        page += f'<article><header><b>{html.escape(row["repo"])}</b><em class="{cls}">{html.escape(row["phase"])}</em></header>'
+        phase = row["phase"]
+        if phase == "ready" and row.get("conflicts"):
+            phase = "overlap"
+        elif phase == "ready" and row.get("waiting"):
+            phase = "waiting"
+        page += f'<article><header><b>{html.escape(row["repo"])}</b><em class="{cls}">{html.escape(phase)}</em></header>'
         client = html.escape(row["client"])
-        change = f' · {int(row["changed"])} changed files' if "changed" in row else ""
+        unit = "file" if row.get("changed") == 1 else "files"
+        change = f' · {int(row["changed"])} changed {unit}' if "changed" in row else ""
         page += f'<p>{client} · <code>{row["id"]}</code>{change}</p>'
         for field in ("conflicts", "waiting", "branch"):
             if row.get(field):
