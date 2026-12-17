@@ -8,7 +8,7 @@ What happens when a coding agent makes a mistake? Agent Control helps you check 
 
 The local CLI works with Codex and Claude Code. You can use it with a single agent or several. Git worktrees keep edits separate and a human decides what to merge.
 
-**Preview · 0.5.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
+**Preview · 0.6.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
 
 This independent CLI shares a name with [agentcontrol/agent-control](https://github.com/agentcontrol/agent-control). This preview uses the local installer below and has no published package.
 
@@ -93,6 +93,7 @@ The optional `policy.json` lives directly in the private Agent Control state dir
 
 ```json
 {
+  "protected_files": ["bin/release", "src/access.py"],
   "protected_dirs": ["src/customer-data", "infra"],
   "deny_tools": ["ExampleTool"],
   "require_check": true,
@@ -100,6 +101,7 @@ The optional `policy.json` lives directly in the private Agent Control state dir
 }
 ```
 
+- `protected_files` adds exact repository-relative paths. Use it for sensitive logic in otherwise ordinary files. Matching ignores case and normalizes Unicode. No wildcard expansion occurs.
 - `protected_dirs` adds root-relative directory names to the built-in handoff rules. Omit leading and trailing slashes. `deny_tools` adds exact names to the optional guard. Neither list removes existing protections.
 - `require_check` applies to handoff and is retained by newly created sessions even after the policy changes. Project checks and explicit commit approval remain separate steps.
 - `anchor_file` points to an existing, account-owned regular file outside the store containing one trusted anchor. No links or multiple hard links. Mount a protected copy read-only. Audit, doctor, dashboard, measure, watch probes and finish check the file automatically. A supplied `--anchor` is checked in addition. Missing or mismatched evidence prevents handoff. The CLI never uploads or rotates this file. Omit the key if you have no trusted anchor yet.
@@ -151,7 +153,9 @@ Signatures attest to the manifest, not the test output. The operator controls th
 
 ### Evaluate classification and outcomes
 
-Run `"$AC" measure` and inspect `assessments`. Have a reviewer independently assign one of `low`, `medium`, `high` or `critical` to sampled assessment keys. Provide the resulting JSON object to `"$AC" measure --risk-labels labels.json`. The output counts underestimates and overestimates and reports accuracy across labeled events. Risk counts use the latest assessment per session. Repeated assessments can influence the sample, so select one per reviewed change.
+Start in observe mode. Export the review queue outside the repository with `"$AC" measure --blind > queue.json`. Only share this file with trusted reviewers. It contains opaque event keys, session IDs, starting commits and proposed tips. Older events may have a null base. Supply the repository and missing base separately. The export omits predictions and keeps the first assessment of each session and commit. Reviewers should inspect the full history independently before seeing the model or rule output.
+
+Create a JSON object mapping each reviewed event key to `low`, `medium`, `high` or `critical`. Leave unreviewed keys out. Run `"$AC" measure --risk-labels labels.json` for coverage, pending count, underestimates, overestimates and accuracy. Only the first assessment key for each session and tip is accepted, even if the policy changed later. When upgrading, match older labels to the exported queue and review any changed context before reusing a label. Risk counts use the latest assessment per session. Multiple commits from one task can still be correlated. For enforcement decisions, select representative independent changes across levels and record who evaluated them. Keep historical replays and model judgments separate from live human reviews.
 
 After the observation period for a finished branch, record outcomes explicitly, for example `"$AC" outcome ID --incident no --reverted yes`. A later entry corrects the previous one for that session. Use a consistent window and avoid counting unmerged branches as successful deployments. Measure reports incident and revert fractions over labeled sessions and the median seconds from quarantine to the first recovery before release. Recovery here means rebuilding a worktree, not restoring a production service. No outcome is inferred from missing data. Compare successive reports before changing enforcement. No thresholds or approval rules change automatically.
 

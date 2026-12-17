@@ -21,7 +21,7 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 LEVELS = ("low", "medium", "high", "critical")
 ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
 CLIENTS = {"codex": "codex", "claude": "claude"}
@@ -128,6 +128,8 @@ def valid_event(e):
         if (not isinstance(e.get("tip"), str) or not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", e["tip"])
                 or not isinstance(e.get("session"), str) or not re.fullmatch("[a-f0-9]{12}", e["session"])):
             return False
+        if "base" in e and (not isinstance(e["base"], str) or not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", e["base"])):
+            return False
         if e["event"] == "outcome":
             if any(type(e.get(k)) is not bool for k in ("incident", "reverted")):
                 return False
@@ -167,7 +169,7 @@ def policy():
     if not os.path.lexists(POLICY):
         return {}
     cfg = json.loads(read_owned(POLICY), object_pairs_hook=unique_object)
-    if not isinstance(cfg, dict) or set(cfg) - {"deny_tools", "protected_dirs", "anchor_file", "require_check", "risk_mode", "review_keys"}:
+    if not isinstance(cfg, dict) or set(cfg) - {"deny_tools", "protected_dirs", "protected_files", "anchor_file", "require_check", "risk_mode", "review_keys"}:
         raise ValueError("Invalid policy or unknown key")
     if cfg.get("risk_mode", "observe") not in ("observe", "enforce"):
         raise ValueError("Invalid risk_mode")
@@ -185,13 +187,13 @@ def policy():
             raise ValueError("Use distinct keys for each role")
     if not isinstance(cfg.get("require_check", False), bool):
         raise ValueError("Expected a boolean require_check")
-    for key in ("deny_tools", "protected_dirs"):
+    for key in ("deny_tools", "protected_dirs", "protected_files"):
         values = cfg.get(key, [])
         if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in values):
             raise ValueError("Invalid list in policy")
-    for name in cfg.get("protected_dirs", []):
+    for name in cfg.get("protected_dirs", []) + cfg.get("protected_files", []):
         if set(name.split("/")) & {"", ".", ".."} or "\\" in name or "\0" in name:
-            raise ValueError("Expected repository-relative directory names")
+            raise ValueError("Expected repository-relative paths")
     if "anchor_file" in cfg:
         name = cfg["anchor_file"]
         if not isinstance(name, str) or not Path(name).is_absolute() or Path(name).resolve().is_relative_to(ROOT):
@@ -249,6 +251,7 @@ def measure(args):
     durations = []
     classified = {}
     predictions = {}
+    samples = {}
     flags = {}
     seen = set()
     for n, line in enumerate(raw.splitlines(), 1):
@@ -259,8 +262,11 @@ def measure(args):
         session = event.get("session")
         if kind == "risk_assessed":
             classified[session] = event["risk"]
-            predictions[f"{n}:" + hashlib.sha256(line).hexdigest()] = dict(
-                risk=event["risk"], mode=event["mode"], session=session, tip=event["tip"])
+            event_id = f"{n}:" + hashlib.sha256(line).hexdigest()
+            predictions[event_id] = dict(risk=event["risk"], mode=event["mode"],
+                                         session=session, tip=event["tip"], base=event.get("base"))
+            # Keep the first assessment stable when finish evaluates the same commit again.
+            samples.setdefault((session, event["tip"]), event_id)
         elif kind == "outcome":
             outcomes[session] = event
         elif kind == "quarantine":
@@ -276,15 +282,22 @@ def measure(args):
         if kind in ("tool_denied", "protected_path_blocked"):
             key = f"{n}:" + hashlib.sha256(line).hexdigest()
             flags[key] = dict(event=kind, session=event.get("session"), ts=event["ts"], label=labels.get(key))
+    if args.blind:
+        print(json.dumps({key: {field: predictions[key][field] for field in ("session", "base", "tip")}
+                          for key in samples.values()}, indent=2))
+        return
     if labels.keys() - flags.keys():
         raise ValueError("Review does not match current audit history")
     missing = len(expected - seen)
     false = sum(v == "false_positive" for v in labels.values())
     truth = json.loads(read_owned(args.risk_labels), object_pairs_hook=unique_object) if args.risk_labels else {}
-    if not isinstance(truth, dict) or truth.keys() - predictions.keys() or any(v not in LEVELS for v in truth.values()):
-        raise ValueError("Invalid risk labels or unknown assessment")
+    if not isinstance(truth, dict) or truth.keys() - set(samples.values()) or any(v not in LEVELS for v in truth.values()):
+        raise ValueError("Expected a valid risk label for the first assessment of each session and commit")
+    reviewed = {(predictions[key]["session"], predictions[key]["tip"]) for key in truth}
     distances = [LEVELS.index(predictions[k]["risk"]) - LEVELS.index(v) for k, v in truth.items()]
-    evaluation = dict(labeled=len(truth), under=sum(d < 0 for d in distances),
+    evaluation = dict(samples=len(samples), pending=len(samples) - len(reviewed),
+                      coverage=len(reviewed) / len(samples) if samples else None,
+                      labeled=len(truth), under=sum(d < 0 for d in distances),
                       over=sum(d > 0 for d in distances),
                       accuracy=distances.count(0) / len(distances) if distances else None)
     observed = len(outcomes)
@@ -345,6 +358,7 @@ def review_paths(work, base, tip, cfg):
                 "--no-renames", "--root", "-m", base + ".." + tip, "--")
     dirs = (".github/workflows/", "migrations/", "src/auth/", "src/billing/") + tuple(
         unicodedata.normalize("NFC", name).casefold() + "/" for name in cfg.get("protected_dirs", []))
+    files = {unicodedata.normalize("NFC", name).casefold() for name in cfg.get("protected_files", [])}
     reasons = set()
     sensitive = {"auth", "authentication", "billing", "payments", "security", "credentials",
                  "secrets", "privacy", "userdata", "customer-data", "user-data", "permissions"}
@@ -356,7 +370,7 @@ def review_paths(work, base, tip, cfg):
         if (name.endswith((".pem", ".key")) or name == ".env"
                 or (name.startswith(".env.") and name not in (".env.example", ".env.sample", ".env.template"))):
             reasons.add("secret_path")
-        if path.startswith(dirs):
+        if path in files or path.startswith(dirs):
             reasons.add("protected_path")
         if (path.startswith((".github/", ".claude/")) or name == "codeowners"
                 or sensitive.intersection(path.split("/")) or sensitive.intersection(re.split(r"[^a-z]+", path))):
@@ -742,7 +756,7 @@ def finish(folder, args):
         tip = checked_tip(work, state)
         cfg = policy()
         report = assessment(folder, work, state, tip, cfg)
-        log(folder.name, "risk_assessed", tip=tip, risk=report["risk"], mode=report["mode"])
+        log(folder.name, "risk_assessed", tip=tip, base=state["base"], risk=report["risk"], mode=report["mode"])
         enforce = report["mode"] == "enforce"
         if report["risk"] == "critical":
             raise ValueError("Potential secret path in commit history. Review before creating a branch.")
@@ -1006,6 +1020,7 @@ def main():
     resume.add_argument("--client", choices=CLIENTS)
     sub.add_parser("heartbeat").add_argument("--max-age", type=int, default=180)
     metrics = sub.add_parser("measure")
+    metrics.add_argument("--blind", action="store_true", help="Export one unlabeled task per session and commit")
     metrics.add_argument("--expected", type=Path)
     metrics.add_argument("--risk-labels", type=Path)
     metrics.add_argument("--reviews", type=Path)
@@ -1112,7 +1127,7 @@ def main():
                 work = tree(folder, state)
                 tip = checked_tip(work, state)
                 report = assessment(folder, work, state, tip, policy())
-                log(folder.name, "risk_assessed", tip=tip, risk=report["risk"], mode=report["mode"])
+                log(folder.name, "risk_assessed", tip=tip, base=state["base"], risk=report["risk"], mode=report["mode"])
                 print(manifest(report), end="")
     elif action == "cleanup":
         cleanup(job(args.id))

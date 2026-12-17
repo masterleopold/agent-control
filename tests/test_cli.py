@@ -424,6 +424,46 @@ Path('done').touch()
         evaluated = json.loads(self.cli("measure", "--risk-labels", labels))["risk_evaluation"]
         self.assertEqual((evaluated["under"], evaluated["accuracy"]), (1, 0))
 
+    def test_blind_queue_deduplicates_and_hides_prediction(self):
+        key, work = self.start()
+        self.assertIsNone(json.loads(self.cli("measure"))["risk_evaluation"]["coverage"])
+        for text in ("one", "two"):
+            (work / "logic").write_text(text)
+            self.commit(work, "logic")
+            self.cli("risk", key)
+            self.cli("risk", key)
+        queue = json.loads(self.cli("measure", "--blind"))
+        self.assertEqual(len(queue), 2)
+        self.assertTrue(all(set(task) == {"base", "tip", "session"} for task in queue.values()))
+        self.assertEqual(len({task["tip"] for task in queue.values()}), 2)
+        report = json.loads(self.cli("measure"))
+        labels = self.base / "review.json"
+        labels.write_text(json.dumps({event: "high" for event in list(report["assessments"])[:2]}))
+        self.cli("measure", "--risk-labels", labels, fail=True)
+        later = next(key for key in report["assessments"] if key not in queue)
+        labels.write_text(json.dumps({later: "high"}))
+        self.cli("measure", "--risk-labels", labels, fail=True)
+        labels.write_text(json.dumps({next(iter(queue)): "high"}))
+        summary = json.loads(self.cli("measure", "--risk-labels", labels))["risk_evaluation"]
+        self.assertEqual((summary["samples"], summary["pending"], summary["coverage"]), (2, 1, 0.5))
+
+    def test_protected_files_match_exactly(self):
+        key, work = self.start()
+        cfg = self.state / "policy.json"
+        cfg.write_text('{"protected_files":["../bad"]}')
+        self.cli("risk", key, fail=True)
+        cfg.write_text('{"protected_files":["CONTROL"]}')
+        (work / "control.md").write_text("description")
+        self.commit(work, "control.md")
+        self.assertEqual(json.loads(self.cli("risk", key))["risk"], "low")
+        (work / "control").write_text("logic")
+        self.commit(work, "control")
+        decision = json.loads(self.cli("risk", key))
+        self.assertEqual(decision["risk"], "high")
+        self.assertIn("protected_path", decision["reasons"])
+        self.cli("finish", key, fail=True)
+        self.cli("finish", key, "--approve", decision["tip"])
+
     def test_build_files_require_review(self):
         key, work = self.start()
         (self.state / "policy.json").write_text('{"risk_mode":"enforce"}')
