@@ -588,6 +588,15 @@ echo '[{"check_runs":[{"name":"Claude Approvals","status":"completed","head_sha"
         result = json.loads(self.cli("risk", key, "--explain"))
         self.assertNotIn("sensitive_output", result["signals"])
 
+    def test_template_change_with_unchanged_logger(self):
+        (self.repo / "worker.ts").write_text("console.log(`user\nname`);")
+        self.commit(self.repo, "worker.ts")
+        key, work = self.start()
+        (work / "worker.ts").write_text("console.log(`user\n${password}`);")
+        self.commit(work, "worker.ts")
+        result = json.loads(self.cli("risk", key, "--explain"))
+        self.assertIn("credential_to_log", result["signals"])
+
     def test_script_flows(self):
         for filename, code, signal in (
             ("worker.ts", "const value: string = req.cookies.get('session');\nlogger.debug(\n value);", "credential_to_log"),

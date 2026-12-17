@@ -641,7 +641,9 @@ def javascript_flows(source, changed):
                 continue
             if token.startswith("`"):
                 for alias in re.findall(r"\$\{\s*([\w$]+)\s*\}", token):
-                    for key, flag in scopes[-1].get(alias, {}).items():
+                    name = re.sub(r"([a-z])([A-Z])", r"\1_\2", alias).lower()
+                    default = {"credential": False} if CREDENTIAL.search(name) else {}
+                    for key, flag in scopes[-1].get(alias, default).items():
                         origins[key] = origins.get(key, False) or flag
                 continue
             if token.startswith(('"', "'")):
@@ -690,7 +692,7 @@ def javascript_flows(source, changed):
                 scopes.pop()
         elif token != ";":
             statement.append(token)
-            touched |= line in changed
+            touched |= any(n in changed for n in range(line, line + token.count("\n") + 1))
             depth = max(0, depth + (token == "(") - (token == ")"))
         line += token.count("\n")
     inspect()
