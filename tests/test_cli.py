@@ -232,6 +232,98 @@ Path('done').touch()
         self.cli("resume", key)
         self.cli("doctor", "--expect-hooks", fail=True)
 
+    def test_anchor_detects_rewritten_history(self):
+        import hashlib
+        key, _ = self.start()
+        anchor = json.loads(self.cli("audit"))["anchor"]
+        self.cli("verify", key)
+        self.cli("doctor", "--anchor", anchor)
+        path = self.state / "audit.jsonl"
+        raw = path.read_bytes().replace(b"creating", b"modified")
+        path.write_bytes(raw)
+        (self.state / "audit.sha256").write_text(hashlib.sha256(raw).hexdigest())
+        self.cli("audit")
+        self.cli("audit", "--anchor", anchor, fail=True)
+        self.cli("finish", key, "--anchor", anchor, fail=True)
+        page = Path(self.cli("dashboard", "--anchor", anchor).strip()).read_text()
+        self.assertIn("Saved audit anchor", page)
+        self.assertIn("Unverified", page)
+        self.cli("watch", "--anchor", anchor, "--count", "1", fail=True)
+
+    def test_watch_checks_history_without_worktree(self):
+        self.cli("watch", "--count", "1", fail=True)
+        key, work = self.start()
+        work.rename(work.with_name("offline"))
+        samples = self.cli("watch", "--interval", "1", "--count", "2").splitlines()
+        self.assertEqual([json.loads(s)["sample"] for s in samples], [1, 2])
+        self.assertEqual(json.loads(samples[1])["anchor"], json.loads(self.cli("audit"))["anchor"])
+        self.cli("doctor", fail=True)
+        self.cli("watch", "--count", "1", "--expect-hooks", fail=True)
+        self.cli("audit", "--anchor", "bad", fail=True)
+
+    def test_intermediate_secret_path_blocks_approval(self):
+        key, work = self.start()
+        self.git(work, "mv", ".gitignore", "fixture.KEY")
+        self.git(work, "commit", "-qm", "test: simulate a restricted path", "--", ".gitignore", "fixture.KEY")
+        self.git(work, "mv", "fixture.KEY", ".gitignore")
+        self.git(work, "commit", "-qm", "test: restore name", "--", ".gitignore", "fixture.KEY")
+        tip = self.git(work, "rev-parse", "HEAD").decode().strip()
+        self.assertIn("secret path", self.cli("finish", key, "--approve", tip, fail=True))
+        self.assertFalse(self.git(work, "branch", "--list", "agent-control/" + key))
+
+    def test_protected_handoff_requires_exact_tip(self):
+        key, work = self.start()
+        folder = work / "src" / "auth"
+        folder.mkdir(parents=True)
+        (folder / "sample").write_text("fixture")
+        self.commit(work, "src/auth/sample")
+        self.assertIn("Protected path", self.cli("finish", key, fail=True))
+        tip = self.git(work, "rev-parse", "HEAD").decode().strip()
+        self.cli("finish", key, "--approve", tip)
+
+    def test_guard_and_observer_are_distinct(self):
+        key, _ = self.start()
+        self.env["AGENT_CONTROL_SESSION"] = key
+        event = dict(hook_event_name="PreToolUse", tool_name="ExampleTool", tool_use_id="private")
+        def guarded(data):
+            result = subprocess.run([sys.executable, CLI, "guard", "--deny-tool", "exampletool"],
+                                    cwd=self.repo, env=self.env, input=json.dumps(data),
+                                    text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 2, result.stderr)
+        import fcntl
+        guarded(event)
+        guarded({})
+        folder = self.state / key
+        state = folder / "state.json"
+        original = state.read_text()
+        self.state.chmod(0o755)
+        try:
+            guarded(event)
+        finally:
+            self.state.chmod(0o700)
+        with (folder / "lock").open("a") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            allowed = dict(event, tool_name="Read")
+            for phase in ("ready", "creating", "setup_failed", "unknown", "finished"):
+                state.write_text(json.dumps(dict(json.loads(original), phase=phase)))
+                guarded(allowed)
+            state.write_text("[]")
+            guarded(allowed)
+            state.write_text(json.dumps(dict(json.loads(original), phase="running")))
+            guarded(event)
+            self.cli("guard", data=json.dumps(allowed))
+            self.cli("hook", data=json.dumps(dict(allowed, hook_event_name="PostToolUse")))
+            self.cli("pause")
+            guarded(allowed)
+            self.cli("unpause")
+            self.cli("quarantine", key)
+            guarded(allowed)
+            self.cli("release", key)
+        guarded(allowed)
+        state.write_text(original)
+        self.assertNotIn("private", (self.state / "audit.jsonl").read_text())
+        self.assertEqual(json.loads(self.cli("doctor"))["gaps"], 0)
+
     def test_path_validation(self):
         self.cli("status", "../outside", fail=True)
         self.env["AGENT_CONTROL_HOME"] = str(self.repo / "nested")

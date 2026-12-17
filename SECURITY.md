@@ -14,6 +14,12 @@ Quarantine and pause affect future cooperating operations. Neither kills process
 
 The local SHA-256 file detects a mismatch between two files. A crash between writes can cause a mismatch. Anyone able to edit both files can replace both. Preserve the entire store and compare it with a trusted external copy. Avoid resetting a checksum to clear an alert. A missing hook, an unmatched call and a failed project check each require investigation. The check command and its output are not retained in the audit log.
 
+## Monitoring and enforcement boundaries
+
+Store trusted anchors outside the client account. For example, a separate operator can retain a dated copy of each reviewed anchor on offline storage. A local watch process can stop, be replaced or lose its in-memory anchor. Monitor its heartbeat independently. A missing sample, an unavailable store or a failed comparison warrants investigation. The monitor reads the full log each time. Allow for log size when choosing its interval and timeout.
+
+Guard requires a client that blocks on hook failures. Test missing IDs, unavailable executables and timeouts in that client. The CLI cannot enforce client behavior. Handoff rules apply to visible Git history in a trusted repository. File names alone cannot identify every secret or risky operation. Review actual changes and retain a separate authorization boundary for publishing.
+
 ## Report a vulnerability
 
 [Report a vulnerability privately on GitHub](https://github.com/masterleopold/agent-control/security/advisories/new). Please keep security reports out of public issues and pull requests.

@@ -19,7 +19,7 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
 CLIENTS = {"codex": "codex", "claude": "claude"}
 PAUSE = ROOT / "paused"
@@ -127,15 +127,77 @@ def valid_event(e):
                     for k in ("call", "target", "session", "tip")))
 
 
-def health(rows, expect_hooks=False):
+def check_anchor(raw, anchor):
+    if anchor is None:
+        return
+    match = re.fullmatch(r"([1-9][0-9]{0,18}):([0-9a-f]{64})", anchor)
+    if not match:
+        raise ValueError("Invalid audit anchor")
+    size = int(match[1])
+    if size > len(raw) or raw[size - 1:size] != b"\n" or hashlib.sha256(raw[:size]).hexdigest() != match[2]:
+        raise ValueError("Audit history differs from the saved anchor")
+
+
+def watch(args):
+    if args.interval < 1 or args.timeout < 1 or args.count < 0:
+        raise ValueError("Use positive intervals and timeouts and a nonnegative count")
+    anchor = args.anchor
+    failed = False
+    iteration = 0
+    while not args.count or iteration < args.count:
+        iteration += 1
+        command = [sys.executable, str(Path(__file__).resolve()), "audit"]
+        if anchor is not None:
+            command.extend(["--anchor", anchor])
+        if args.expect_hooks:
+            command.append("--expect-hooks")
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=args.timeout, check=False)
+            report = json.loads(result.stdout)
+            if not isinstance(report, dict) or result.returncode not in (0, 1) or not isinstance(report.get("issues"), list):
+                raise ValueError("Invalid probe")
+            if report.get("integrity") not in ("matched", "empty", "unverified"):
+                raise ValueError("Invalid integrity result")
+            if result.returncode and not report["issues"]:
+                raise ValueError("Missing diagnostic")
+            if report["integrity"] == "matched":
+                anchor = report["anchor"]
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            report = dict(issues=["Audit probe failed or timed out"], integrity="unknown")
+        failed |= bool(report["issues"])
+        print(json.dumps(dict(ts=int(time.time()), sample=iteration, integrity=report["integrity"],
+                              anchor=anchor, issues=report["issues"])), flush=True)
+        if args.count and iteration >= args.count:
+            return int(failed)
+        time.sleep(args.interval)
+
+
+def review_paths(work, base, tip):
+    # The output branch exposes intermediate commits, including merged sides.
+    paths = git(work, "--no-replace-objects", "log", "--format=", "--name-only", "-z",
+                "--no-renames", "--root", "-m", base + ".." + tip, "--")
+    protected = False
+    for raw in paths.split(b"\0"):
+        path = os.fsdecode(raw).casefold()
+        name = path.rsplit("/", 1)[-1]
+        if (name.endswith((".pem", ".key")) or name == ".env"
+                or (name.startswith(".env.") and name not in (".env.example", ".env.sample", ".env.template"))):
+            raise ValueError("Potential secret path in commit history. Review before creating a branch.")
+        if path.startswith((".github/workflows/", "migrations/", "src/auth/", "src/billing/")):
+            protected = True
+    return protected
+
+
+def health(rows, expect_hooks=False, anchor=None):
     try:
         with lock(ROOT / "audit.lock", wait=True):
             raw, digest = audit_data()
+        check_anchor(raw, anchor)
         events = [json.loads(line) for line in raw.splitlines()]
         if not all(map(valid_event, events)):
             raise ValueError("Invalid audit records")
     except (ValueError, OSError):
-        return dict(integrity="unverified", issues=["Audit history unavailable or changed"],
+        return dict(integrity="unverified", issues=["Audit history unavailable, changed or inconsistent with anchor"],
                     hooks=0, gaps=None, recent=[])
     pending = {}
     hooks = gaps = 0
@@ -176,6 +238,8 @@ def health(rows, expect_hooks=False):
             gaps += 1
     gaps += sum(pending.values())
     issues = []
+    if not events:
+        issues.append("No audit history available")
     if expect_hooks:
         if not hooks:
             issues.append("No hook events observed")
@@ -189,6 +253,7 @@ def health(rows, expect_hooks=False):
         if row["phase"] in ("inspect", "interrupted", "setup_failed"):
             issues.append(row["phase"] + ": " + row["id"])
     return dict(integrity="matched" if events else "empty", sha256=digest,
+                anchor=f"{len(raw)}:{digest}" if events else None,
                 issues=issues, hooks=hooks, gaps=gaps, daily=daily, checks=checks, recovered=recovered,
                 recent=events[-6:][::-1])
 
@@ -419,7 +484,7 @@ def verify(folder, command):
         print(tip)
 
 
-def finish(folder, approval):
+def finish(folder, approval, anchor):
     with lock(folder / "lock"), lock(ROOT / "registry.lock", wait=True):
         state = load(folder)
         if state["phase"] == "finished":
@@ -427,11 +492,14 @@ def finish(folder, approval):
         work = tree(folder, state)
         available(folder)
         with lock(ROOT / "audit.lock", wait=True):
-            audit_data()
+            check_anchor(audit_data()[0], anchor)
         report = inspect(folder, state)
         if report["waiting"] or report["conflicts"]:
             raise ValueError(json.dumps(report))
         tip = checked_tip(work, state)
+        if review_paths(work, state["base"], tip) and approval != tip:
+            log(folder.name, "protected_path_blocked", tip=tip)
+            raise ValueError("Protected path in history. Review the commit and pass --approve with its full ID")
         if state.get("require_check"):
             if not (folder / "verified").exists() or read_owned(folder / "verified") != tip.encode():
                 raise ValueError("Run verify with a project check for this commit")
@@ -477,7 +545,7 @@ def cleanup(folder):
         log(folder.name, "cleaned")
 
 
-def hook():
+def hook(deny=None):
     key = os.environ.get("AGENT_CONTROL_SESSION", "")
     job(key)
     payload = sys.stdin.buffer.read(1024 * 1024 + 1)
@@ -492,11 +560,30 @@ def hook():
     call = data.get("tool_use_id") or data.get("call_id") or ""
     if not isinstance(call, str):
         raise ValueError("Expected a string call ID")
-    log(key, event, call=hashlib.sha256(call.encode()).hexdigest()[:24] if call else None)
+    fingerprint = hashlib.sha256(call.encode()).hexdigest()[:24] if call else None
+    if deny is not None:
+        tool = data.get("tool_name")
+        if event != "PreToolUse" or not isinstance(tool, str) or not tool.strip() or not call.strip():
+            raise ValueError("Guard requires a named PreToolUse event")
+        with lock(ROOT / "registry.lock", wait=True):
+            folder = job(key)
+            try:
+                with lock(folder / "lock"):
+                    leased = False
+            except BlockingIOError:
+                leased = True
+            if (not leased or os.path.lexists(PAUSE) or os.path.lexists(folder / "hold")
+                    or load(folder)["phase"] != "running" or tool.strip().casefold() in deny):
+                log(key, "tool_denied", call=fingerprint)
+                print("Agent Control denied this tool request", file=sys.stderr)
+                return 2
+            log(key, event, call=fingerprint)
+    else:
+        log(key, event, call=fingerprint)
 
 
-def dashboard(rows):
-    report = health(rows)
+def dashboard(rows, anchor):
+    report = health(rows, anchor=anchor)
     held = [r for r in rows if r.get("held")]
     findings = list(report["issues"])
     for row in rows:
@@ -574,6 +661,9 @@ article,.columns{padding-inline:12px}
     integrity = report["integrity"]
     tone = {"matched": "finished", "unverified": "warn"}.get(integrity, "")
     page += f'<div class="line">Audit checksum<em class="{tone}">{integrity.capitalize()}</em></div>'
+    if anchor is not None:
+        label = "Matched" if integrity == "matched" else "Unverified"
+        page += f'<div class="line">Saved audit anchor<em class="{tone}">{label}</em></div>'
     gaps = report["gaps"]
     status = ("Unknown" if gaps is None else f"{gaps} unmatched" if gaps else
               "Paired" if report["hooks"] else "No observations")
@@ -657,16 +747,40 @@ def main():
     output = sub.add_parser("finish")
     output.add_argument("id")
     output.add_argument("--approve", metavar="COMMIT")
-    sub.add_parser("doctor").add_argument("--expect-hooks", action="store_true")
+    output.add_argument("--anchor")
+    sub.add_parser("guard").add_argument("--deny-tool", action="append", default=[])
+    sub.add_parser("dashboard").add_argument("--anchor")
+    for name in ("doctor", "audit", "watch"):
+        probe = sub.add_parser(name)
+        probe.add_argument("--expect-hooks", action="store_true")
+        probe.add_argument("--anchor")
+        if name == "watch":
+            probe.add_argument("--interval", type=int, default=60)
+            probe.add_argument("--timeout", type=int, default=30)
+            probe.add_argument("--count", type=int, default=0)
     for action in ("cleanup", "status", "quarantine", "release", "recover"):
         sub.add_parser(action).add_argument("id")
-    for action in ("list", "suggest", "dashboard", "pause", "unpause", "hook"):
+    for action in ("list", "suggest", "pause", "unpause", "hook"):
         sub.add_parser(action)
     args = parser.parse_args()
-    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if ROOT.stat().st_uid != os.getuid() or ROOT.stat().st_mode & 0o077:
-        raise ValueError("Use a dedicated private state directory with mode 0700")
+    try:
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if ROOT.stat().st_uid != os.getuid() or ROOT.stat().st_mode & 0o077:
+            raise ValueError("Use a dedicated private state directory with mode 0700")
+        if args.action == "guard":
+            return hook({name.strip().casefold() for name in args.deny_tool})
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        if args.action != "guard":
+            raise
+        print("Agent Control could not authorize this tool request", file=sys.stderr)
+        return 2
     action = args.action
+    if action == "watch":
+        return watch(args)
+    if action == "audit":
+        report = health([], args.expect_hooks, args.anchor)
+        print(json.dumps(report))
+        return int(bool(report["issues"]))
     if action == "start":
         with lock(ROOT / "registry.lock", wait=True):
             folder = create(args.repo, args.client, args.after, require_check=args.require_check)
@@ -695,7 +809,7 @@ def main():
     elif action == "resume":
         return run(job(args.id), args.client)
     elif action == "finish":
-        finish(job(args.id), args.approve)
+        finish(job(args.id), args.approve, args.anchor)
     elif action == "cleanup":
         cleanup(job(args.id))
     elif action == "status":
@@ -714,13 +828,13 @@ def main():
     else:
         rows = [summary(folder, state) for folder, state in sessions()]
         if action == "doctor":
-            report = health(rows, args.expect_hooks)
+            report = health(rows, args.expect_hooks, args.anchor)
             report["held"] = [r["id"] for r in rows if r["held"]]
             report["paused"] = os.path.lexists(PAUSE)
             print(json.dumps(report, indent=2))
             return int(bool(report["issues"]))
         if action == "dashboard":
-            dashboard(rows)
+            dashboard(rows, args.anchor)
         elif action == "suggest":
             candidates = [r for r in rows if not r["held"] and r["phase"] in ("ready", "interrupted")
                           and not r.get("waiting") and not r.get("conflicts")]

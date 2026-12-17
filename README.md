@@ -8,7 +8,7 @@ What happens when a coding agent makes a mistake? Agent Control helps you check 
 
 The local CLI works with Codex and Claude Code. You can use it with a single agent or several. Git worktrees keep edits separate and a human decides what to merge.
 
-**Preview · 0.2.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
+**Preview · 0.3.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
 
 This independent CLI shares a name with [agentcontrol/agent-control](https://github.com/agentcontrol/agent-control). This preview uses the local installer below and has no published package.
 
@@ -43,7 +43,7 @@ The launcher uses `codex` or `claude` on PATH and the client's existing login. I
 | Trace | Session transitions, verification outcomes, recovery links, local checksum and seven daily buckets | The same account can rewrite the log and checksum. |
 | Recover | A fresh session at the original base commit while retaining the held worktree | External changes, credentials, uncommitted files and databases are outside Git recovery. |
 
-All checks run on demand. The dashboard is a snapshot. This preview includes no background watchdog, external audit anchor, automatic shell interception or organization-wide approval system.
+Run a one-time check or start a foreground monitor. You control where to store trusted audit anchors. Agent Control does not register system services, upload logs or configure client permissions.
 
 ## Verify before handing off a change
 
@@ -70,6 +70,35 @@ For work that requires a check, add `--require-check` when creating the session.
 ## Check the audit trail
 
 Run `doctor` for the checksum, recent events, local-day counts for the past seven days, holds and unmatched tool events. The command exits nonzero for audit errors, missing session history, incomplete hook pairs or interrupted work. Pending calls may still be running. Use `doctor --expect-hooks` if hooks are configured. It also flags a store without tool events and launches without any subsequent tool event. A successful report cannot establish complete coverage or assess the quality of the code. Check the dashboard for project check failures and shared paths.
+
+## Monitor the audit log separately
+
+Start with a trusted store containing at least one event. Run `"$AC" audit` and review the JSON. Save its `anchor` value (byte length and SHA-256) through a separate trusted channel. Keep a copy that the client account cannot change. Use that previously saved value as `ANCHOR` below. Generating a new value from a suspect log defeats this comparison.
+
+```sh
+"$AC" audit --anchor "$ANCHOR"
+"$AC" doctor --anchor "$ANCHOR" --expect-hooks
+"$AC" dashboard --anchor "$ANCHOR"
+"$AC" watch --anchor "$ANCHOR" --interval 60 --timeout 30 --count 3
+```
+
+- `audit` checks the history without opening worktrees or running Git. It verifies the saved prefix while allowing new events. Missing history, truncated data, a changed prefix, or an invalid anchor produces a nonzero exit. Use `finish ID --anchor "$ANCHOR"` to require this check before creating a branch. An anchor covers only the bytes it identifies.
+- `watch` runs a separate audit process per sample and writes one JSON line to stdout, including issues and the last accepted anchor. Watch keeps that anchor in memory across probes. A failed probe leaves it in place. Without an initial anchor, trust begins at the first valid log. Preserve a reviewed anchor separately across restarts.
+- Omit `--count` for continuous foreground monitoring until Ctrl-C. Bounded runs exit nonzero if any sample reports issues. Set `--expect-hooks` only when hooks should be present. A pending call may be in progress. A quiet monitor is not proof of success. Check for missing samples from an independent supervisor.
+- Only `doctor` adds session and worktree diagnostics. The dashboard reports a static result. Inspect the integrity field even if HTML generation succeeds.
+
+## Protect handoff and tool execution
+
+At finish, Agent Control checks changed paths in the commit range from the session base through the proposed tip, including intermediate changes. Review every commit separately for content and secrets.
+
+| Changed path | Behavior |
+| --- | --- |
+| Filename ending in `.pem` or `.key`, or named `.env` or `.env.*` | Block branch creation even with approval. The exact sample names `.env.example`, `.env.sample` and `.env.template` are exempt. |
+| Root paths under `.github/workflows/`, `migrations/`, `src/auth/` or `src/billing/` | Require `finish ID --approve FULL_COMMIT_ID` after review. Required project checks still apply. |
+
+Matching is case-insensitive. A deletion can trigger the same rule as an addition. This policy does not scan file contents or stop a client from making an independent commit or push. If a secret was committed, preserve evidence privately and follow your incident process.
+
+For a client that honors blocking pre-tool hooks, configure `guard --deny-tool TOOL_NAME` in place of `hook` for PreToolUse only. Repeat the flag for each exact tool name. The adapter reads the event on stdin, checks `tool_name` case-insensitively and requires a nonempty call ID, a running session with its lock held and the launched session environment. It also denies requests while paused, held or finished. Use only with clients that require exit zero to proceed. Test your client's handling of errors and timeouts in a disposable session before relying on it. Continue using `hook` for post events. Guard logs denials without saving arguments. It cannot interpret arbitrary commands inside allowed tools or control uninstrumented processes.
 
 ### Upgrading from 0.1
 
@@ -101,7 +130,7 @@ Conflicts are conservative path overlaps with the source or another unfinished s
 
 By default, private state lives under `~/.local/state/agent-control`. Set `AGENT_CONTROL_HOME` to an absolute path outside your repositories to separate stores. The directory must be owned by you with mode 0700. Keep it in place while worktrees are registered.
 
-Session lifecycle events are recorded locally. For optional tool events, configure a client to send one JSON object on standard input to the absolute executable path with argument `hook`. Launched clients inherit `AGENT_CONTROL_SESSION` and `AGENT_CONTROL_HOME`. Supported events are `PreToolUse`, `PostToolUse` and `PostToolUseFailure` in the `hook_event_name` field. The adapter accepts up to 1 MiB of input per event. It records the event and a truncated SHA-256 digest of `tool_use_id` or `call_id` when present. It does not act as a permission gate. Missing events can occur. See [security boundaries](SECURITY.md).
+Session lifecycle events are recorded locally. For optional tool events, configure a client to send one JSON object on standard input to the absolute executable path with argument `hook`. Launched clients inherit `AGENT_CONTROL_SESSION` and `AGENT_CONTROL_HOME`. Supported events are `PreToolUse`, `PostToolUse` and `PostToolUseFailure` in the `hook_event_name` field. The adapter accepts up to 1 MiB of input per event. It records the event and a truncated SHA-256 digest of `tool_use_id` or `call_id` when present. The observation-only `hook` command does not gate permissions. Missing events can occur. See [security boundaries](SECURITY.md).
 
 Use `python3 install.py update` or `python3 install.py uninstall`. All three installer commands support `--bin DIRECTORY`. Remove any client hook configuration you added before uninstalling. The installer retains worktrees, branches and state. It checks a stored SHA-256 digest before updating or removing a copy. If your copy is locally modified or predates the digest, preserve it and install into a new directory. If another tool uses the same command name, keep using the absolute path.
 
