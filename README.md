@@ -8,7 +8,7 @@ What happens when a coding agent makes a mistake? Agent Control helps you check 
 
 The local CLI works with Codex and Claude Code. You can use it with a single agent or several. Git worktrees keep edits separate and a human decides what to merge.
 
-**Preview · 0.6.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
+**Preview · 0.7.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
 
 This independent CLI shares a name with [agentcontrol/agent-control](https://github.com/agentcontrol/agent-control). This preview uses the local installer below and has no published package.
 
@@ -151,11 +151,28 @@ Use OpenSSH with `ssh-keygen -Y` for signing and verification. In the local poli
 
 Signatures attest to the manifest, not the test output. The operator controls the store and can bypass this local workflow. Use remote protections for accountable review.
 
+### Inspect advisory changes
+
+Run `"$AC" risk ID --explain` for a path decision, the candidate level, scan status and matched categories. Continue signing the output of plain `risk ID`. The extended JSON is for inspection only. Neither advisory signals nor AI labels can approve, block or downgrade a change. Finish computes and records both results. The path rules above still determine the handoff requirements.
+
+The candidate starts at the path level. A matched operation raises low or medium to high. The local scanner examines added and removed lines across the commit range, including intermediate commits. Patterns cover authentication, billing, permissions, approval policy, destructive operations and possible sensitive output. A removed check can be just as important as a new one. Rule matches are hints for a reviewer. Comments, string literals, test code and naming conventions can mislead the scanner.
+
+The scanner skips binary content and lines over 16 KiB, marking the assessment partial. A patch over 4 MiB, a Git error or a 15-second read timeout produces an unavailable result. Partial and unavailable scans have no candidate score. Only categories, status and decisions enter the audit record. No source is sent to a model. Even a complete scan cannot establish data flow or detect every sensitive operation.
+
 ### Evaluate classification and outcomes
 
 Start in observe mode. Export the review queue outside the repository with `"$AC" measure --blind > queue.json`. Only share this file with trusted reviewers. It contains opaque event keys, session IDs, starting commits and proposed tips. Older events may have a null base. Supply the repository and missing base separately. The export omits predictions and keeps the first assessment of each session and commit. Reviewers should inspect the full history independently before seeing the model or rule output.
 
 Create a JSON object mapping each reviewed event key to `low`, `medium`, `high` or `critical`. Leave unreviewed keys out. Run `"$AC" measure --risk-labels labels.json` for coverage, pending count, underestimates, overestimates and accuracy. Only the first assessment key for each session and tip is accepted, even if the policy changed later. When upgrading, match older labels to the exported queue and review any changed context before reusing a label. Risk counts use the latest assessment per session. Multiple commits from one task can still be correlated. For enforcement decisions, select representative independent changes across levels and record who evaluated them. Keep historical replays and model judgments separate from live human reviews.
+
+For an independent AI comparison, have a separate reviewer assess the same commits without seeing predictions. Supply AI decisions in a second file using the same queue keys. The CLI reads these files locally. It does not call a model or transmit your changes.
+
+```sh
+"$AC" measure --risk-labels human.json --ai-labels ai.json
+"$AC" dashboard --risk-labels human.json --ai-labels ai.json
+```
+
+The comparison uses only complete scans with human labels and, when requested, AI labels for the same keys. It reports accuracy and counts of underestimates and overestimates for each method. The original top-level accuracy uses all human-labeled path decisions. Older assessments without scan metadata are excluded from the paired comparison. With only `--ai-labels`, the dashboard shows agreement counts without reporting human accuracy. Missing evidence is never counted as a correct prediction.
 
 After the observation period for a finished branch, record outcomes explicitly, for example `"$AC" outcome ID --incident no --reverted yes`. A later entry corrects the previous one for that session. Use a consistent window and avoid counting unmerged branches as successful deployments. Measure reports incident and revert fractions over labeled sessions and the median seconds from quarantine to the first recovery before release. Recovery here means rebuilding a worktree, not restoring a production service. No outcome is inferred from missing data. Compare successive reports before changing enforcement. No thresholds or approval rules change automatically.
 

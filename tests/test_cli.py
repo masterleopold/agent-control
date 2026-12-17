@@ -545,6 +545,79 @@ echo '[{"check_runs":[{"name":"Claude Approvals","status":"completed","head_sha"
         self.assertIn("observe mode", result["checks"][0]["title"])
         self.cli("github", key, "--repo", "sample/../app", fail=True)
 
+    def test_advisory_content_does_not_change_handoff_or_log_code(self):
+        key, work = self.start()
+        file = work / "logic.py"
+        file.write_text("verifyToken(private_marker)\ncharge(customer)\nuser.role = 'owner'\n")
+        self.commit(work, file.name)
+        file.write_text("total = 100\n")
+        self.commit(work, file.name)
+        summary = json.loads(self.cli("risk", key, "--explain"))
+        self.assertEqual((summary["risk"], summary["candidate"]), ("medium", "high"))
+        self.assertEqual(summary["signals"], ["authentication", "authorization", "billing"])
+        self.assertNotIn("signals", json.loads(self.cli("risk", key)))
+        self.cli("finish", key)
+        self.assertNotIn("private_marker", (self.state / "audit.jsonl").read_text())
+        self.assertIn("Advisory · high", Path(self.cli("dashboard").strip()).read_text())
+
+    def test_invalid_scan_metadata_is_rejected(self):
+        import hashlib
+        key, work = self.start()
+        (self.state / "audit.sha256").unlink()
+        tip = self.git(work, "rev-parse", "HEAD").decode().strip()
+        for fields in (dict(candidate="high"), dict(scan="partial", signals=[]),
+                       dict(scan="complete", signals=[], candidate=None)):
+            raw = (json.dumps(dict(event="risk_assessed", session=key, tip=tip, ts=1,
+                                   mode="observe", risk="medium", **fields)) + "\n").encode()
+            (self.state / "audit.jsonl").write_bytes(raw)
+            self.cli("baseline", "--trust-sha256", hashlib.sha256(raw).hexdigest(), fail=True)
+
+    def test_sensitive_output_in_neutral_file(self):
+        key, work = self.start()
+        for code in ("notify(all_members, customer_email)", "log.info(request.headers.cookie)"):
+            (work / "worker.py").write_text(code)
+            self.commit(work, "worker.py")
+            result = json.loads(self.cli("risk", key, "--explain"))
+            self.assertEqual(result["candidate"], "high")
+            self.assertIn("sensitive_output", result["signals"])
+
+    def test_partial_patch_is_not_scored(self):
+        key, work = self.start()
+        (work / "asset").write_bytes(b"data\0")
+        self.commit(work, "asset")
+        item = json.loads(self.cli("risk", key, "--explain"))
+        self.assertEqual(item["scan"], "partial")
+        self.assertIsNone(item["candidate"])
+        metrics = json.loads(self.cli("measure"))
+        self.assertEqual(metrics["risk_evaluation"]["complete"], 0)
+
+    def test_paired_evaluation_and_ui_roles(self):
+        key, work = self.start()
+        labels = self.base / "labels.json"
+        ai = self.base / "ai.json"
+        for line in ('<span role="img">Example</span>', 'protected_files = ["deploy"]'):
+            (work / "sample").write_text(line)
+            self.commit(work, "sample")
+            self.cli("risk", key)
+        first, second = json.loads(self.cli("measure", "--blind"))
+        ai.write_text(json.dumps({second: "medium"}))
+        report = json.loads(self.cli("measure", "--ai-labels", ai))
+        self.assertIsNone(report["risk_evaluation"]["comparison"]["ai"]["accuracy"])
+        self.assertEqual(report["assessments"][first]["signals"], [])
+        labels.write_text(json.dumps({first: "medium", second: "high"}))
+        options = ("--risk-labels", labels, "--ai-labels", ai)
+        result = json.loads(self.cli("measure", *options))["risk_evaluation"]
+        self.assertEqual(result["accuracy"], 0.5)
+        self.assertEqual(result["comparison"]["candidate"]["accuracy"], 1.0)
+        self.assertEqual(result["comparison"]["risk"]["under"], 1)
+        self.assertEqual(result["comparison"]["ai"]["under"], 1)
+        self.assertEqual(result["comparison"]["risk"]["labeled"], 1)
+        page = Path(self.cli("dashboard", *options).strip()).read_text()
+        self.assertIn("100% of 1", page)
+        self.assertIn("AI review accuracy", page)
+        ai.write_text('{"unknown":"medium"}')
+        self.cli("dashboard", *options, fail=True)
+
     def test_path_validation(self):
         self.cli("status", "../outside", fail=True)
         self.env["AGENT_CONTROL_HOME"] = str(self.repo / "nested")

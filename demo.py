@@ -26,14 +26,14 @@ with tempfile.TemporaryDirectory() as tmp:
         "commit", "--allow-empty", "-qm", "test: create local demo")
     item = json.loads(control("start", "--require-check"))
     key, work = item["id"], Path(item["work"])
-    (work / "total.txt").write_text("105")
-    run("git", "-C", work, "add", "--", "total.txt")
+    (work / "total.json").write_text('{"charge": 105}')
+    run("git", "-C", work, "add", "--", "total.json")
     run("git", "-C", work, "-c", "user.name=Demo", "-c", "user.email=demo@example.invalid",
-        "commit", "-qm", "test: simulate an incorrect total", "--", "total.txt")
-    decision = json.loads(control("risk", key))
-    if decision["risk"] != "medium" or decision["mode"] != "observe":
+        "commit", "-qm", "test: simulate an incorrect total", "--", "total.json")
+    decision = json.loads(control("risk", key, "--explain"))
+    if decision["risk"] != "medium" or decision["mode"] != "observe" or decision["candidate"] != "high":
         sys.exit("Unexpected risk assessment")
-    test = "from pathlib import Path; raise SystemExit(Path('total.txt').read_text() != '100')"
+    test = "import json; raise SystemExit(json.load(open('total.json'))['charge'] != 100)"
     result = subprocess.run([sys.executable, cli, "verify", key, "--", sys.executable, "-c", test],
                             cwd=repo, env=env, capture_output=True)
     if result.returncode == 0:
@@ -42,9 +42,9 @@ with tempfile.TemporaryDirectory() as tmp:
     restored = json.loads(control("recover", key))
     report = json.loads(control("doctor"))
     if (not any(e["event"] == "verification_failed" for e in report["recent"])
-            or report["held"] != [key] or (repo / "total.txt").exists()
-            or (Path(restored["work"]) / "total.txt").exists()
-            or (work / "total.txt").read_text() != "105"):
+            or report["held"] != [key] or (repo / "total.json").exists()
+            or (Path(restored["work"]) / "total.json").exists()
+            or json.loads((work / "total.json").read_text())["charge"] != 105):
         sys.exit("Recovery checks failed")
     print("Check failed as expected. Session held. Clean base restored. Original work preserved.")
     page = Path(control("dashboard"))

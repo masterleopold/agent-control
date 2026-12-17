@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import stat
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 LEVELS = ("low", "medium", "high", "critical")
 ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
 CLIENTS = {"codex": "codex", "claude": "claude"}
@@ -33,10 +34,12 @@ def clean_env():
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in keep}
 
 
+def git_command(repo, *args):
+    return ["git", "--no-optional-locks", "-C", str(repo), "-c", "core.fsmonitor=false", *args]
+
+
 def git(repo, *args):
-    env = clean_env()
-    return subprocess.check_output(["git", "--no-optional-locks", "-C", str(repo),
-                                    "-c", "core.fsmonitor=false", *args], env=env, timeout=60)
+    return subprocess.check_output(git_command(repo, *args), env=clean_env(), timeout=60)
 
 
 def oid(repo):
@@ -127,6 +130,18 @@ def valid_event(e):
     if isinstance(e, dict) and e.get("event") in ("risk_assessed", "outcome"):
         if (not isinstance(e.get("tip"), str) or not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", e["tip"])
                 or not isinstance(e.get("session"), str) or not re.fullmatch("[a-f0-9]{12}", e["session"])):
+            return False
+        scan_fields = {"scan", "signals", "candidate"}
+        if scan_fields.intersection(e):
+            if not scan_fields.issubset(e) or e["event"] != "risk_assessed":
+                return False
+            if (e["scan"] not in ("complete", "partial", "unavailable")
+                    or not isinstance(e.get("signals"), list)
+                    or any(not isinstance(k, str) or k not in SIGNALS and k != "sensitive_output" for k in e["signals"])
+                    or (e.get("candidate") not in LEVELS if e["scan"] == "complete" else e.get("candidate") is not None)):
+                return False
+        if "reasons" in e and (not isinstance(e["reasons"], list) or any(
+                r not in ("implementation", "sensitive_path", "protected_path", "secret_path") for r in e["reasons"])):
             return False
         if "base" in e and (not isinstance(e["base"], str) or not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", e["base"])):
             return False
@@ -229,6 +244,46 @@ def heartbeat(max_age):
         return {"status": "unknown"}
 
 
+def collect_prediction(predictions, samples, n, line, event):
+    session = event["session"]
+    event_id = f"{n}:" + hashlib.sha256(line).hexdigest()
+    predictions[event_id] = {key: event.get(key) for key in
+                             ("session", "base", "tip", "mode", "risk", "signals", "candidate", "scan", "reasons")}
+    samples.setdefault((session, event["tip"]), event_id)
+
+
+def evaluate(predictions, samples, args):
+    def labels(path):
+        data = json.loads(read_owned(path), object_pairs_hook=unique_object) if path else {}
+        if not isinstance(data, dict) or data.keys() - set(samples.values()) or any(v not in LEVELS for v in data.values()):
+            raise ValueError("Expected a valid risk label for the first assessment of each session and commit")
+        return data
+
+    def scores(distances):
+        return dict(labeled=len(distances), under=sum(d < 0 for d in distances),
+                    over=sum(d > 0 for d in distances),
+                    accuracy=distances.count(0) / len(distances) if distances else None)
+
+    truth = labels(args.risk_labels)
+    ai = labels(args.ai_labels)
+    result = scores([LEVELS.index(predictions[k]["risk"]) - LEVELS.index(v) for k, v in truth.items()])
+    result.update(samples=len(samples), pending=len(samples) - len(truth),
+                  coverage=len(truth) / len(samples) if samples else None)
+    complete = {k for k in samples.values() if predictions[k]["scan"] == "complete" and predictions[k]["candidate"] in LEVELS}
+    paired = complete.intersection(truth)
+    if args.ai_labels:
+        paired.intersection_update(ai)
+    comparison = {}
+    for source in (("risk", "candidate", "ai") if args.ai_labels else ("risk", "candidate")):
+        comparison[source] = scores([LEVELS.index(ai[k] if source == "ai" else predictions[k][source])
+                                     - LEVELS.index(truth[k]) for k in paired])
+    result.update(comparison=comparison, complete=len(complete), ai_labels=len(ai),
+                  ai_agreement={source: sum(predictions[k][source] == ai[k] for k in complete.intersection(ai))
+                                for source in ("risk", "candidate")},
+                  ai_shared=len(complete.intersection(ai)))
+    return result
+
+
 def measure(args):
     with lock(ROOT / "audit.lock", wait=True):
         raw, digest = audit_data()
@@ -250,8 +305,7 @@ def measure(args):
     held = {}
     durations = []
     classified = {}
-    predictions = {}
-    samples = {}
+    predictions, samples = {}, {}
     flags = {}
     seen = set()
     for n, line in enumerate(raw.splitlines(), 1):
@@ -262,11 +316,7 @@ def measure(args):
         session = event.get("session")
         if kind == "risk_assessed":
             classified[session] = event["risk"]
-            event_id = f"{n}:" + hashlib.sha256(line).hexdigest()
-            predictions[event_id] = dict(risk=event["risk"], mode=event["mode"],
-                                         session=session, tip=event["tip"], base=event.get("base"))
-            # Keep the first assessment stable when finish evaluates the same commit again.
-            samples.setdefault((session, event["tip"]), event_id)
+            collect_prediction(predictions, samples, n, line, event)
         elif kind == "outcome":
             outcomes[session] = event
         elif kind == "quarantine":
@@ -290,16 +340,7 @@ def measure(args):
         raise ValueError("Review does not match current audit history")
     missing = len(expected - seen)
     false = sum(v == "false_positive" for v in labels.values())
-    truth = json.loads(read_owned(args.risk_labels), object_pairs_hook=unique_object) if args.risk_labels else {}
-    if not isinstance(truth, dict) or truth.keys() - set(samples.values()) or any(v not in LEVELS for v in truth.values()):
-        raise ValueError("Expected a valid risk label for the first assessment of each session and commit")
-    reviewed = {(predictions[key]["session"], predictions[key]["tip"]) for key in truth}
-    distances = [LEVELS.index(predictions[k]["risk"]) - LEVELS.index(v) for k, v in truth.items()]
-    evaluation = dict(samples=len(samples), pending=len(samples) - len(reviewed),
-                      coverage=len(reviewed) / len(samples) if samples else None,
-                      labeled=len(truth), under=sum(d < 0 for d in distances),
-                      over=sum(d > 0 for d in distances),
-                      accuracy=distances.count(0) / len(distances) if distances else None)
+    evaluation = evaluate(predictions, samples, args)
     observed = len(outcomes)
     rates = {k: sum(e[k] for e in outcomes.values()) / observed if observed else None
              for k in ("incident", "reverted")}
@@ -388,6 +429,87 @@ def review_paths(work, base, tip, cfg):
     return level, sorted(reasons)
 
 
+# Match changes in operations and policy identifiers, including removed checks.
+SIGNALS = {
+    "authentication": r"\b(login|logout|authenticate|authentication|password|oauth|jwt|verify token|session cookie|api key|mfa)\b",
+    "billing": r"\b(billing|charge|refund|invoice|payment|checkout session|stripe|subscription)\b",
+    "authorization": r"\b(permission[s]?|authorize|authorization|is admin|access control|access token|allowlist|denylist|grant|revoke|chmod|chown|sudo|role[s]?)\b",
+    "approval_policy": r"\b(approve|approval|protected files|protected dirs|risk mode|review keys|require check|signatures|guard|quarantine)\b",
+    "data_loss": r"\b(drop (table|database)|truncate table|delete from|rmtree|unlink|worktree remove)\b",
+}
+SENSITIVE_OUTPUT = re.compile(r"\b(cookie[s]?|password|secret|authorization|credentials?|token|api key|customer email|email address|user email|personal data)\b")
+OUTPUT_CALL = re.compile(r"\b(log|logger|console|print|notify|send|broadcast|publish|emit|export|trace|debug|warn|error)\b")
+RULES = {key: re.compile(value) for key, value in SIGNALS.items()}
+
+
+def patch(work, base, tip):
+    # Bound memory and wait time without writing source to the state directory.
+    cmd = git_command(work, "--no-replace-objects", "log", "--format=", "-p", "-m", "--root",
+                      "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0",
+                      "--src-prefix=a/", "--dst-prefix=b/", base + ".." + tip, "--")
+    deadline = time.monotonic() + 15
+    data = bytearray()
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=clean_env()) as proc:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                    return None
+                block = os.read(proc.stdout.fileno(), 65536)
+                if not block:
+                    return data if proc.wait(timeout=remaining) == 0 else None
+                data.extend(block)
+                if len(data) > 4 * 1024 * 1024:
+                    return None
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def content_review(work, base, tip, level):
+    try:
+        data = patch(work, base, tip)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        data = None
+    if data is None:
+        return dict(candidate=None, signals=[], scan="unavailable")
+    hits = set()
+    in_hunk = False
+    partial = False
+    for line in data.split(b"\n"):
+        if line.startswith(b"diff --git "):
+            in_hunk = False
+        elif line.startswith(b"@@ "):
+            in_hunk = True
+        elif not in_hunk:
+            if line.startswith((b"Binary files ", b"GIT binary patch")):
+                partial = True
+        elif line.startswith((b"+", b"-")):
+            if len(line) > 16384:
+                partial = True
+                continue
+            text = line[1:].decode("utf-8", "replace").strip()
+            if not text or text.startswith(("#", "//", "/*", "* ")) or not re.search(r"[()=:{}]|\b(?:drop|delete|grant|revoke|truncate|chmod|chown|sudo)\s", text, re.I):
+                continue
+            # ARIA roles describe presentation, not access rights.
+            text = re.sub(r"""\brole\s*=\s*["'][\w-]+["']""", "", text) if "<" in text else text
+            words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+            words = re.sub("[^a-z0-9]+", " ", words.lower())
+            if OUTPUT_CALL.search(words) and SENSITIVE_OUTPUT.search(words):
+                hits.add("sensitive_output")
+            hits.update(k for k, rule in RULES.items() if rule.search(words))
+    candidate = "high" if hits and level in ("low", "medium") else level
+    return dict(candidate=None if partial else candidate, signals=sorted(hits),
+                scan="partial" if partial else "complete")
+
+
+def record_risk(folder, work, report):
+    extra = content_review(work, report["base"], report["tip"], report["risk"])
+    log(folder.name, "risk_assessed", tip=report["tip"], base=report["base"], risk=report["risk"],
+        mode=report["mode"], reasons=report["reasons"], **extra)
+    return extra
+
+
 def assessment(folder, work, state, tip, cfg):
     level, reasons = review_paths(work, state["base"], tip, cfg)
     requirements = ["project_check"]
@@ -435,7 +557,7 @@ def github_checks(repo, tip):
     print(json.dumps(dict(repository=repo, tip=tip, advisory_only=True, checks=checks), indent=2))
 
 
-def health(rows, expect_hooks=False, anchor=None):
+def health(rows, expect_hooks=False, anchor=None, view=None):
     try:
         with lock(ROOT / "audit.lock", wait=True):
             raw, digest = audit_data()
@@ -447,6 +569,13 @@ def health(rows, expect_hooks=False, anchor=None):
     except (ValueError, OSError):
         return dict(integrity="unverified", issues=["Audit history unavailable, changed or inconsistent with anchor"],
                     hooks=0, gaps=None, recent=[])
+    evaluation = None
+    if view is not None:
+        predictions, samples = {}, {}
+        for n, (line, event) in enumerate(zip(raw.splitlines(), events), 1):
+            if event["event"] == "risk_assessed":
+                collect_prediction(predictions, samples, n, line, event)
+        evaluation = evaluate(predictions, samples, view)
     pending = {}
     hooks = gaps = 0
     observed = set()
@@ -503,7 +632,7 @@ def health(rows, expect_hooks=False, anchor=None):
             issues.append("Missing session history: " + row["id"])
         if row["phase"] in ("inspect", "interrupted", "setup_failed"):
             issues.append(row["phase"] + ": " + row["id"])
-    return dict(integrity="matched" if events else "empty", sha256=digest, external_anchor=external,
+    return dict(integrity="matched" if events else "empty", evaluation=evaluation, sha256=digest, external_anchor=external,
                 anchor=f"{len(raw)}:{digest}" if events else None,
                 issues=issues, hooks=hooks, gaps=gaps, daily=daily, risks=risks, checks=checks, recovered=recovered,
                 recent=events[-6:][::-1])
@@ -756,7 +885,7 @@ def finish(folder, args):
         tip = checked_tip(work, state)
         cfg = policy()
         report = assessment(folder, work, state, tip, cfg)
-        log(folder.name, "risk_assessed", tip=tip, base=state["base"], risk=report["risk"], mode=report["mode"])
+        record_risk(folder, work, report)
         enforce = report["mode"] == "enforce"
         if report["risk"] == "critical":
             raise ValueError("Potential secret path in commit history. Review before creating a branch.")
@@ -848,8 +977,9 @@ def hook(deny=None):
         log(key, event, call=fingerprint)
 
 
-def dashboard(rows, anchor):
-    report = health(rows, anchor=anchor)
+def dashboard(rows, args):
+    anchor = args.anchor
+    report = health(rows, anchor=anchor, view=args)
     held = [r for r in rows if r.get("held")]
     findings = list(report["issues"])
     for row in rows:
@@ -939,6 +1069,23 @@ article,.columns{padding-inline:12px}
               "Paired" if report["hooks"] else "No observations")
     tone = "warn" if gaps else ""
     page += f'<div class="line">Hook events<em class="{tone}">{status}</em></div></div>'
+    evaluation = report.get("evaluation")
+    if evaluation and evaluation["samples"]:
+        page += '<h2>Risk evaluation</h2><div class="sessions">'
+        page += f'<div class="line">Labeled changes<span>{evaluation["labeled"]} / {evaluation["samples"]}</span></div>'
+        page += f'<div class="line">Complete scans<span>{evaluation["complete"]} / {evaluation["samples"]}</span></div>'
+        for key, title in (("risk", "Paths"), ("candidate", "Paths + changes"), ("ai", "AI review")):
+            score = evaluation["comparison"].get(key)
+            if score is None:
+                continue
+            result = "No shared labels"
+            if score["labeled"]:
+                result = f'{score["accuracy"]:.0%} of {score["labeled"]} · {score["under"]} under · {score["over"]} over'
+            page += f'<div class="line">{title} accuracy<span>{result}</span></div>'
+        if evaluation["ai_shared"]:
+            counts = evaluation["ai_agreement"]
+            page += f'<div class="line">AI agreement<span>Paths {counts["risk"]} · Changes {counts["candidate"]} · Total {evaluation["ai_shared"]}</span></div>'
+        page += "</div>"
     page += "<h2>Detections</h2>"
     for finding in findings:
         page += f'<div class="notice">{html.escape(finding)}</div>'
@@ -989,6 +1136,12 @@ article,.columns{padding-inline:12px}
         if risk:
             label = f'Last assessment · {risk["risk"]} · {risk["mode"]} · {risk["tip"][:12]}'
             page += f"<p>{html.escape(label)}</p>"
+            if risk.get("reasons"):
+                page += "<p>Path rules · " + html.escape(", ".join(risk["reasons"]).replace("_", " ")) + "</p>"
+            if "scan" in risk:
+                signals = ", ".join(risk["signals"]).replace("_", " ") or "no matched operations"
+                suggested = risk["candidate"] or risk["scan"]
+                page += f'<p>Advisory · {html.escape(suggested)} · {html.escape(signals)}</p>'
         for field in ("conflicts", "waiting", "branch"):
             if row.get(field):
                 value = row[field] if field == "branch" else ", ".join(row[field])
@@ -1032,7 +1185,9 @@ def main():
     outcome.add_argument("id")
     outcome.add_argument("--incident", required=True, choices=("yes", "no"))
     outcome.add_argument("--reverted", required=True, choices=("yes", "no"))
-    sub.add_parser("risk").add_argument("id")
+    risk = sub.add_parser("risk")
+    risk.add_argument("id")
+    risk.add_argument("--explain", action="store_true", help="Show advisory signals instead of a signing manifest")
     output = sub.add_parser("finish")
     output.add_argument("id")
     output.add_argument("--submitter-sig", type=Path)
@@ -1040,7 +1195,11 @@ def main():
     output.add_argument("--approve", metavar="COMMIT")
     output.add_argument("--anchor")
     sub.add_parser("guard").add_argument("--deny-tool", action="append", default=[])
-    sub.add_parser("dashboard").add_argument("--anchor")
+    view = sub.add_parser("dashboard")
+    view.add_argument("--anchor")
+    view.add_argument("--risk-labels", type=Path)
+    for command in (view, metrics):
+        command.add_argument("--ai-labels", type=Path)
     for name in ("doctor", "audit", "watch"):
         probe = sub.add_parser(name)
         probe.add_argument("--expect-hooks", action="store_true")
@@ -1127,8 +1286,8 @@ def main():
                 work = tree(folder, state)
                 tip = checked_tip(work, state)
                 report = assessment(folder, work, state, tip, policy())
-                log(folder.name, "risk_assessed", tip=tip, base=state["base"], risk=report["risk"], mode=report["mode"])
-                print(manifest(report), end="")
+                extra = record_risk(folder, work, report)
+                print(manifest(dict(report, **extra) if args.explain else report), end="")
     elif action == "cleanup":
         cleanup(job(args.id))
     elif action == "status":
@@ -1153,7 +1312,7 @@ def main():
             print(json.dumps(report, indent=2))
             return int(bool(report["issues"]))
         if action == "dashboard":
-            dashboard(rows, args.anchor)
+            dashboard(rows, args)
         elif action == "suggest":
             candidates = [r for r in rows if not r["held"] and r["phase"] in ("ready", "interrupted")
                           and not r.get("waiting") and not r.get("conflicts")]

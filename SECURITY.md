@@ -28,6 +28,8 @@ Use trusted Git history, client executables and OpenSSH binaries. Two different 
 
 Treat path-based classifications as fallible. Even documentation can affect a build, contain sensitive data or change agent instructions. Keep independent remote controls for publishing and deployment. The optional GitHub query reads check runs only. Check titles and display names do not authenticate a reviewer.
 
+The advisory scanner processes committed patches locally. It has no visibility into uncommitted changes or external effects. A partial or missing scan requires independent review. Keep the label files and dashboard private. Assign human reference labels without seeing automated predictions. Do not use a model-generated label file as evidence of human approval.
+
 ## Report a vulnerability
 
 [Report a vulnerability privately on GitHub](https://github.com/masterleopold/agent-control/security/advisories/new). Please keep security reports out of public issues and pull requests.
