@@ -1,0 +1,176 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "agent-control"
+
+
+class Sessions(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.repo = self.base / "demo & sample"
+        self.repo.mkdir()
+        self.state = self.base / "state"
+        self.env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(HOME=str(self.base), AGENT_CONTROL_HOME=str(self.state),
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        self.git(self.repo, "init", "-q")
+        self.git(self.repo, "config", "user.name", "Fixture")
+        self.git(self.repo, "config", "user.email", "fixture@example.invalid")
+        (self.repo / ".gitignore").write_text("cache/\n")
+        self.commit(self.repo, ".gitignore")
+        (self.repo / "original").write_text("keep")
+        self.bin = self.base / "bin"
+        self.bin.mkdir()
+        for name in ("codex","claude"):
+            path = self.bin / name
+            path.write_text('#!/bin/sh\nprintf "%s" "${0##*/}" > client\n')
+            path.chmod(0o755)
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+
+    def git(self, repo, *args):
+        return subprocess.check_output(["git", "-C", repo, *args], env=self.env)
+
+    def commit(self, repo, name):
+        self.git(repo, "add", "--", name)
+        self.git(repo, "commit", "-qm", "test: create fixture", "--", name)
+
+    def cli(self, *args, fail=False, data=None):
+        proc = subprocess.run([sys.executable, CLI, *args], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True, input=data, timeout=15)
+        self.assertEqual(bool(proc.returncode), fail, proc.stderr)
+        return proc.stderr if fail else proc.stdout
+
+    def start(self, *args):
+        item = json.loads(self.cli("start", *args))
+        return item["id"], Path(item["work"])
+
+    def test_isolation_and_handoff(self):
+        key, work = self.start("--launch")
+        self.assertFalse((work / "original").exists())
+        self.assertEqual((work / "client").read_text(), "codex")
+        self.cli("resume", key, "--client", "claude")
+        self.assertEqual((work / "client").read_text(), "claude")
+        self.assertEqual(json.loads(self.cli("suggest"))["id"], key)
+        self.cli("finish", key, fail=True)
+        self.commit(work, "client")
+        branch = self.cli("finish", key).strip()
+        self.assertEqual(self.git(self.repo, "show", branch + ":client"), b"claude")
+        self.cli("cleanup", key)
+        self.assertFalse(work.exists())
+        self.assertFalse((self.repo / "client").exists())
+        self.assertEqual((self.repo / "original").read_text(), "keep")
+
+    def test_overlap(self):
+        a, left = self.start()
+        b, right = self.start()
+        (left / "name").write_text("left")
+        self.commit(left, "name")
+        (right / "NAME").write_text("right")
+        self.assertEqual(json.loads(self.cli("status", a))["conflicts"], {b:1})
+        self.cli("finish", a, fail=True)
+        self.assertEqual((right / "NAME").read_text(), "right")
+
+    def test_source_changes(self):
+        key, work = self.start()
+        (work / "original").write_text("proposal")
+        self.commit(work, "original")
+        self.assertIn("source", self.cli("finish", key, fail=True))
+
+    def test_dependency_and_pause(self):
+        a, _ = self.start()
+        b, _ = self.start("--after", a)
+        self.cli("resume", b, fail=True)
+        self.cli("pause")
+        self.cli("start", fail=True)
+        self.cli("finish", a, fail=True)
+        self.cli("unpause")
+        self.cli("finish", a)
+        self.cli("resume", b)
+
+    def test_cleanup_protects_ignored(self):
+        key, work = self.start()
+        self.cli("finish", key)
+        (work / "cache").mkdir()
+        (work / "cache/local").write_text("keep")
+        self.cli("cleanup", key, fail=True)
+        self.assertTrue((work / "cache/local").exists())
+
+    def test_private_hook_and_html(self):
+        key, _ = self.start()
+        self.env["AGENT_CONTROL_SESSION"] = key
+        self.cli("hook", data=json.dumps(dict(hook_event_name="PreToolUse", tool_use_id="private-id",
+                                              tool_input={"command":"private-message"})))
+        text = (self.state / "audit.jsonl").read_text()
+        self.assertIn("PreToolUse", text)
+        self.assertNotIn("private", text)
+        self.cli("hook", data="{}", fail=True)
+        page = Path(self.cli("dashboard").strip()).read_text()
+        self.assertIn("demo &amp; sample", page)
+        self.assertNotIn(str(self.base), page)
+        self.assertNotIn("<script", page)
+
+    def test_path_validation(self):
+        self.cli("status", "../outside", fail=True)
+        self.env["AGENT_CONTROL_HOME"] = str(self.repo / "nested")
+        self.cli("start", fail=True)
+
+    def test_duplicate_launch_and_crash(self):
+        key, work = self.start()
+        (self.bin / "codex").write_text("#!/bin/sh\necho safe > progress\nexec sleep 15\n")
+        proc = subprocess.Popen([sys.executable, CLI, "resume", key], cwd=self.repo, env=self.env,
+                                start_new_session=True)
+        try:
+            for _ in range(100):
+                if (work / "progress").exists():
+                    break
+                time.sleep(.05)
+            self.assertTrue((work / "progress").exists())
+            self.cli("resume", key, "--client", "claude", fail=True)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, 9)
+            proc.wait(timeout=5)
+        self.assertEqual(json.loads(self.cli("status", key))["phase"], "interrupted")
+        self.cli("resume", key, "--client", "claude")
+        self.assertEqual((work / "progress").read_text().strip(), "safe")
+
+    def test_install_retains_data(self):
+        key, work = self.start()
+        target = self.base / "tools"
+        for action in ("install","update","uninstall"):
+            subprocess.run([sys.executable, ROOT/"install.py", action, "--bin", target],
+                           env=self.env, check=True, capture_output=True)
+            if action != "uninstall":
+                subprocess.run([target/"agent-control", "status", key], env=self.env,
+                               capture_output=True, check=True)
+        self.assertFalse((target / "agent-control").exists())
+        self.assertTrue(work.is_dir())
+
+    def test_failed_setup_does_not_block_peer(self):
+        key, work = self.start()
+        (work / "ok").write_text("safe")
+        self.commit(work, "ok")
+        failed = self.state / "abc123abc123"
+        failed.mkdir()
+        state = json.loads((self.state / key / "state.json").read_text())
+        state["phase"] = "setup_failed"
+        (failed / "state.json").write_text(json.dumps(state))
+        self.assertIn("agent-control/", self.cli("finish", key))
+
+    def test_install_refuses_foreign_executable(self):
+        original = self.bin / "agent-control"
+        original.write_text("untouched")
+        for action in ("install", "update", "uninstall"):
+            proc = subprocess.run([sys.executable, ROOT/"install.py", action, "--bin", self.bin],
+                                  env=self.env, capture_output=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(original.read_text(), "untouched")

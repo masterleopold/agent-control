@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+# Agent Control standalone CLI
+"""Coordinate local coding agents in separate Git worktrees."""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+
+VERSION = "0.1.0"
+ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
+CLIENTS = {"codex": "codex", "claude": "claude"}
+PAUSE = ROOT / "paused"
+
+
+def git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.check_output(["git", "--no-optional-locks", "-C", str(repo),
+                                    "-c", "core.fsmonitor=false", *args], env=env, timeout=60)
+
+
+def oid(repo):
+    return git(repo, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+
+
+def active():
+    if os.path.lexists(PAUSE):
+        raise ValueError("Paused. Run unpause before starting or finishing work.")
+
+
+def atomic(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as out:
+        out.write(text)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, path)
+
+
+@contextlib.contextmanager
+def lock(path, wait=False):
+    with path.open("a") as file:
+        fcntl.flock(file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield file
+
+
+def job(key):
+    if not re.fullmatch("[a-f0-9]{12}", key):
+        raise ValueError("Invalid session ID")
+    folder = ROOT / key
+    if folder.is_symlink() or not (folder / "state.json").is_file():
+        raise ValueError("Unknown session")
+    return folder
+
+
+def load(folder):
+    return json.loads((folder / "state.json").read_text())
+
+
+def log(key, event, **fields):
+    record = dict(ts=int(time.time()), session=key, event=event, **fields)
+    with (ROOT / "audit.jsonl").open("a") as out:
+        fcntl.flock(out, fcntl.LOCK_EX)
+        out.write(json.dumps(record) + "\n")
+        out.flush()
+
+
+def save(folder, state, **changes):
+    state.update(changes, updated=time.time_ns())
+    atomic(folder / "state.json", json.dumps(state))
+    log(folder.name, state["phase"], client=state["client"])
+
+
+def sessions():
+    result = []
+    for path in ROOT.glob("????????????/state.json"):
+        folder = job(path.parent.name)
+        result.append((folder, load(folder)))
+    return sorted(result, key=lambda row: row[1]["updated"], reverse=True)
+
+
+def create(repo, client, after):
+    active()
+    base = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
+    if ROOT.is_relative_to(base) or base.is_relative_to(ROOT):
+        raise ValueError("Keep the state directory outside the managed repository")
+    for key in after:
+        job(key)
+    commit = oid(base)
+    common = git(base, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    folder = ROOT / secrets.token_hex(6)
+    folder.mkdir(mode=0o700)
+    state = dict(repo=str(base), common=os.fsdecode(common), base=commit, client=client,
+                 after=sorted(set(after)), phase="creating")
+    save(folder, state)
+    try:
+        git(base, "worktree", "add", "--detach", str(folder / "work"), commit)
+    except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+        save(folder, state, phase="setup_failed")
+        print("Inspect session " + folder.name, file=sys.stderr)
+        raise
+    save(folder, state, phase="ready")
+    return folder
+
+
+def tree(folder, state):
+    work = folder / "work"
+    if work.is_symlink() or not (work / ".git").is_file():
+        raise ValueError("Worktree unavailable: " + folder.name)
+    common = git(work, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    if os.fsdecode(common) != state["common"]:
+        raise ValueError("Wrong repository for " + folder.name)
+    return work
+
+
+def names(repo, base):
+    paths = set()
+    for args in (("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, "--"),
+                 ("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, "--"),
+                 ("ls-files", "--others", "--exclude-standard", "-z", "--")):
+        for raw in git(repo, *args).split(b"\0"):
+            if raw:
+                paths.add(unicodedata.normalize("NFC", os.fsdecode(raw)).casefold())
+    return paths
+
+
+def inspect(folder, state):
+    own = names(tree(folder, state), state["base"])
+    conflicts = {}
+    if own:
+        others = [("source", Path(state["repo"]), state["base"])]
+        for peer, info in sessions():
+            if info["phase"] in ("setup_failed", "creating") and not (peer / "work").exists():
+                continue
+            if peer != folder and info["common"] == state["common"] and info["phase"] != "finished":
+                others.append((peer.name, tree(peer, info), info["base"]))
+        for key, repo, base in others:
+            overlap = own & names(repo, base)
+            if overlap:
+                conflicts[key] = len(overlap)
+    waiting = [k for k in state["after"] if load(job(k))["phase"] != "finished"]
+    return dict(changed=len(own), conflicts=conflicts, waiting=waiting)
+
+
+def summary(folder, state):
+    row = dict(id=folder.name, repo=Path(state["repo"]).name, phase=state["phase"],
+               client=state["client"], branch=state.get("branch"), updated=state["updated"])
+    if state["phase"] != "finished":
+        try:
+            with lock(folder / "lock"):
+                if state["phase"] == "running":
+                    row["phase"] = "interrupted"
+        except BlockingIOError:
+            row["phase"] = "running"
+        try:
+            row.update(inspect(folder, state))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            row["phase"] = "inspect"
+    return row
+
+
+def run(folder, client):
+    with lock(folder / "lock") as lease:
+        state = load(folder)
+        if state["phase"] == "finished":
+            raise ValueError("Already finished")
+        work = tree(folder, state)
+        client = client or state["client"]
+        report = inspect(folder, state)
+        if report["waiting"] or report["conflicts"]:
+            print(json.dumps(report), file=sys.stderr)
+        if report["waiting"]:
+            raise ValueError("Waiting for dependencies")
+        with lock(ROOT / "registry.lock", wait=True):
+            active()
+            save(folder, state, phase="running", client=client)
+        code = 130
+        try:
+            args = [CLIENTS[client]]
+            env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(PWD=str(work), AGENT_CONTROL_SESSION=folder.name, AGENT_CONTROL_HOME=str(ROOT))
+            code = subprocess.call(args, cwd=work, env=env, pass_fds=(lease.fileno(),))
+            return code
+        finally:
+            save(folder, state, phase="ready" if code == 0 else "interrupted")
+
+
+def finish(folder):
+    with lock(folder / "lock"), lock(ROOT / "registry.lock", wait=True):
+        state = load(folder)
+        if state["phase"] == "finished":
+            raise ValueError("Already finished")
+        work = tree(folder, state)
+        tip = oid(work)
+        report = inspect(folder, state)
+        if report["waiting"] or report["conflicts"]:
+            raise ValueError(json.dumps(report))
+        if git(work, "status", "--porcelain", "-uall"):
+            raise ValueError("Commit or resolve pending changes in the worktree first")
+        git(work, "merge-base", "--is-ancestor", state["base"], tip)
+        git(work, "diff", "--check", state["base"], tip, "--")
+        active()
+        branch = None
+        if oid(work) != tip or git(work, "status", "--porcelain", "-uall"):
+            raise ValueError("Worktree changed during finish")
+        if tip != state["base"]:
+            branch = "agent-control/" + folder.name
+            ref = "refs/heads/" + branch
+            # Recover a ref created just before a crash without overwriting any ref.
+            if git(work, "for-each-ref", "--format=%(objectname)", ref).strip() != tip.encode():
+                git(work, "update-ref", ref, tip, "")
+        save(folder, state, phase="finished", branch=branch, tip=tip)
+        print(branch or "No new commits")
+
+
+def cleanup(folder):
+    with lock(folder / "lock"), lock(ROOT / "registry.lock", wait=True):
+        state = load(folder)
+        if state["phase"] != "finished":
+            raise ValueError("Finish first")
+        work = tree(folder, state)
+        if (oid(work) != state["tip"] or git(work, "branch", "--show-current").strip()
+                or git(work, "status", "--porcelain", "--ignored", "-uall")):
+            raise ValueError("Worktree changed or contains local files")
+        if state["branch"] and git(work, "rev-parse", "refs/heads/" + state["branch"]).strip() != state["tip"].encode():
+            raise ValueError("Output branch changed")
+        active()
+        git(state["repo"], "worktree", "remove", str(work))
+        log(folder.name, "cleaned")
+
+
+def hook():
+    key = os.environ.get("AGENT_CONTROL_SESSION", "")
+    job(key)
+    data = json.loads(sys.stdin.buffer.read(1024 * 1024))
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object")
+    event = data.get("hook_event_name")
+    if event not in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
+        raise ValueError("Unsupported event")
+    call = str(data.get("tool_use_id") or data.get("call_id") or "")
+    log(key, event, call=hashlib.sha256(call.encode()).hexdigest()[:24] if call else None)
+
+
+def dashboard(rows):
+    counts = {"Sessions":len(rows), "Running":sum(r["phase"] == "running" for r in rows),
+              "Conflicts":sum(bool(r.get("conflicts")) for r in rows),
+              "Finished":sum(r["phase"] == "finished" for r in rows)}
+    page = """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Agent Control · Sessions</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f6f5ef;color:#183634;font:16px/1.55 system-ui}
+main{max-width:1100px;margin:auto;padding:5vw 4vw}header,section{display:flex;align-items:center;gap:12px}
+header{justify-content:space-between;border-bottom:2px solid;padding-bottom:16px}
+small,code{font:13px ui-monospace,monospace}header b{font-size:20px}h1{font-size:clamp(32px,5vw,54px);letter-spacing:-.05em;margin:28px 0 16px}
+section{display:grid;grid-template-columns:repeat(4,1fr)}section div{background:#e3eae2;border-radius:10px;padding:16px}
+strong{display:block;font-size:32px}article{margin-top:14px;background:white;border:1px solid #d5dfda;padding:18px;border-radius:12px;overflow-wrap:anywhere}
+article header{border-bottom:1px solid #ddd}em{font:600 14px system-ui;background:#dff2ea;padding:5px 10px;border-radius:20px}
+.warn{color:#843d10;background:#ffecd6}p{margin:10px 0 0}footer{margin:32px 0;color:#506561}
+@media(max-width:620px){section{grid-template-columns:1fr 1fr}header{flex-wrap:wrap}}
+</style><main><header><b>Agent Control</b><small>LOCAL / """ + ("PAUSED" if PAUSE.exists() else "ACTIVE")
+    page += "</small></header><h1>Work sessions</h1><section>"
+    page += "".join(f"<div>{label}<strong>{n}</strong></div>" for label,n in counts.items()) + "</section>"
+    for row in rows:
+        warning = row.get("conflicts") or row.get("waiting") or row["phase"] in ("interrupted", "inspect")
+        cls = "warn" if warning else ""
+        page += f'<article><header><b>{html.escape(row["repo"])}</b><em class="{cls}">{html.escape(row["phase"])}</em></header>'
+        client = html.escape(row["client"])
+        change = f' · {int(row["changed"])} changed files' if "changed" in row else ""
+        page += f'<p>{client} · <code>{row["id"]}</code>{change}</p>'
+        for field in ("conflicts", "waiting", "branch"):
+            if row.get(field):
+                value = row[field] if field == "branch" else ", ".join(row[field])
+                page += f'<p>{field.title()} · <code>{html.escape(value)}</code></p>'
+        page += "</article>"
+    if not rows:
+        page += "<p>No sessions yet. Use <code>agent-control start</code> inside a repository.</p>"
+    page += f"<footer>Snapshot · {datetime.datetime.now():%Y-%m-%d %H:%M:%S} local time</footer></main></html>"
+    atomic(ROOT / "dashboard.html", page)
+    print(ROOT / "dashboard.html")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
+    sub = parser.add_subparsers(dest="action", required=True)
+    start = sub.add_parser("start", help="Create a detached worktree from HEAD")
+    start.add_argument("--repo", type=Path, default=Path.cwd())
+    start.add_argument("--client", choices=CLIENTS, default="codex")
+    start.add_argument("--after", action="append", default=[], metavar="ID")
+    start.add_argument("--launch", action="store_true")
+    resume = sub.add_parser("resume", help="Open an existing worktree with either client")
+    resume.add_argument("id")
+    resume.add_argument("--client", choices=CLIENTS)
+    for action in ("finish", "cleanup", "status"):
+        sub.add_parser(action).add_argument("id")
+    for action in ("list", "suggest", "dashboard", "pause", "unpause", "hook"):
+        sub.add_parser(action)
+    args = parser.parse_args()
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if ROOT.stat().st_uid != os.getuid() or ROOT.stat().st_mode & 0o077:
+        raise ValueError("Use a dedicated private state directory with mode 0700")
+    action = args.action
+    if action == "start":
+        with lock(ROOT / "registry.lock", wait=True):
+            folder = create(args.repo, args.client, args.after)
+        print(json.dumps(dict(id=folder.name, work=str(folder / "work"))), flush=True)
+        if args.launch:
+            return run(folder, args.client)
+    elif action == "resume":
+        return run(job(args.id), args.client)
+    elif action == "finish":
+        finish(job(args.id))
+    elif action == "cleanup":
+        cleanup(job(args.id))
+    elif action == "status":
+        folder = job(args.id)
+        print(json.dumps(summary(folder, load(folder)), indent=2))
+    elif action == "hook":
+        hook()
+    elif action in ("pause", "unpause"):
+        with lock(ROOT / "registry.lock", wait=True):
+            if action == "pause":
+                atomic(PAUSE, "paused")
+            else:
+                PAUSE.unlink(missing_ok=True)
+            log(None, action)
+    else:
+        rows = [summary(folder, state) for folder, state in sessions()]
+        if action == "dashboard":
+            dashboard(rows)
+        elif action == "suggest":
+            candidates = [r for r in rows if r["phase"] in ("ready", "interrupted")
+                          and not r.get("waiting") and not r.get("conflicts")]
+            print(json.dumps(max(candidates, default=None, key=lambda r:
+                                 (bool(r["changed"]), r["phase"] == "interrupted", r["updated"]))))
+        else:
+            print(json.dumps(rows, indent=2))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"agent-control: {error}", file=sys.stderr)
+        sys.exit(1)
