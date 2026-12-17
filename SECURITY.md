@@ -6,7 +6,11 @@ Locks coordinate cooperating processes. They cannot prevent external Git operati
 
 The state directory contains absolute paths, repository metadata, worktrees, event timestamps and session IDs. Audit records are editable by the same account. HTML snapshots can reveal repository names and activity. Keep them private. Logs are retained until you remove them. Stop all clients and check for registered worktrees before moving state.
 
-For this local preview, report issues privately to the person who supplied your copy. A public reporting channel has not been configured. Never include credentials, real session data or private source in a public report.
+## Report a vulnerability
+
+[Report a vulnerability privately on GitHub](https://github.com/masterleopold/agent-control/security/advisories/new). Please keep security reports out of public issues and pull requests.
+
+Include the affected commit or version, your OS, Python and Git versions, the impact and steps to reproduce in a disposable repository. Use synthetic data. Omit credentials, local paths, private source, session logs and dashboard snapshots.
 
 ## Before using a release
 

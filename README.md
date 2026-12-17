@@ -6,7 +6,7 @@
 
 Run Codex and Claude Code in separate Git worktrees. See which sessions touched the same files, reopen interrupted work and create local branches for human review.
 
-**Local preview · 0.1.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
+**Preview · 0.1.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
 
 This independent CLI shares a name with [agentcontrol/agent-control](https://github.com/agentcontrol/agent-control). This preview uses the local installer below and has no published package.
 
@@ -64,4 +64,4 @@ Use `python3 install.py update` or `python3 install.py uninstall`. All three ins
 
 ## Project status
 
-This is a standalone preview. The scope is local session coordination and lifecycle auditing. The license text is [Apache-2.0](LICENSE). Before a public release, confirm the project name, licensing and a private security contact.
+This is a standalone preview. The scope is local session coordination and lifecycle auditing. The license text is [Apache-2.0](LICENSE). See [SECURITY.md](SECURITY.md#report-a-vulnerability) to report a vulnerability privately.
