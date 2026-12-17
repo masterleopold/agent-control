@@ -42,4 +42,4 @@ Inspect the source or compare the archive with a trusted copy. The installer's e
 
 Review every commit before sharing an output branch. Finish retains intermediate commits, including any files that were added and later removed. The hook accepts only the documented event types and records a digest of the call identifier. It does not authenticate the sender. Treat events as local diagnostics.
 
-The advisory Python scan parses committed source without importing it. It inspects up to 24 Python file revisions, 256 KiB each and 2 MiB total, with a 30,000-node limit per syntax tree. Parse errors and exceeded limits yield incomplete evidence. The scan cannot verify recipient authorization or prove that a value has been sanitized.
+The advisory scan parses Python and tokenizes JavaScript and TypeScript without executing committed code. It inspects up to 24 file revisions across these languages, 256 KiB each and 2 MiB total, with a 30,000-node limit per Python syntax tree and 30,000 tokens per script. Parse errors and exceeded limits yield incomplete evidence. The scan cannot verify recipient authorization or prove that a value has been sanitized.

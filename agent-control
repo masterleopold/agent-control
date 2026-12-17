@@ -24,7 +24,7 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 LEVELS = ("low", "medium", "high", "critical")
 ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
 CLIENTS = {"codex": "codex", "claude": "claude"}
@@ -593,6 +593,110 @@ def python_flows(source, changed):
     return hits
 
 
+JS_TOKEN = re.compile(
+    r"""//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+    r"""|`(?:\\[\s\S]|[^`\\])*`|[\w$]+|=>|===?|\S"""
+)
+
+
+def javascript_flows(source, changed):
+    # Limit inference to simple statements. Keep source line numbers even
+    # across comments so an unrelated edit cannot activate an old sink.
+    hits = set()
+    scopes = [{}]
+    statement = []
+    touched = False
+
+    def inspect():
+        if not statement:
+            return
+        tokens = statement
+        if tokens[0] in ("let", "const", "var"):
+            tokens = tokens[1:]
+        target = None
+        if len(tokens) >= 3 and (tokens[1] == "=" or tokens[1] == ":" and "=" in tokens):
+            target = tokens[0]
+            tokens = tokens[tokens.index("=") + 1:]
+        methods = {"notify", "send", "broadcast", "publish", "sendInvoice", "send_invoice"}
+        sink = next((i for i, name in enumerate(tokens[:-1])
+                     if tokens[i + 1] == "(" and (name in LOG_METHODS or name in methods)), None)
+        if sink is None and not target:
+            return
+        method = None
+        if sink is not None:
+            method = tokens[sink]
+            nesting = 1
+            stop = sink + 2
+            while stop < len(tokens):
+                nesting += (tokens[stop] == "(") - (tokens[stop] == ")")
+                if not nesting:
+                    break
+                stop += 1
+            tokens = tokens[sink + 2:stop]
+        origins = {}
+        for index, token in enumerate(tokens):
+            if (not index or tokens[index - 1] != ".") and token in scopes[-1]:
+                for key, flag in scopes[-1][token].items():
+                    origins[key] = origins.get(key, False) or flag
+                continue
+            if token.startswith("`"):
+                for alias in re.findall(r"\$\{\s*([\w$]+)\s*\}", token):
+                    for key, flag in scopes[-1].get(alias, {}).items():
+                        origins[key] = origins.get(key, False) or flag
+                continue
+            if token.startswith(('"', "'")):
+                if not index or tokens[index - 1] not in ("[", "("):
+                    continue
+                if tokens[index - 1] == "(" and tokens[index - 2:index] != ["get", "("]:
+                    continue
+                token = token[1:-1]
+            name = re.sub(r"([a-z])([A-Z])", r"\1_\2", token).lower()
+            if CREDENTIAL.search(name):
+                origins.setdefault("credential", False)
+            elif name in ("all_members", "all_users", "everyone", "organization_members"):
+                origins.setdefault("group", False)
+            elif name in ("invoice", "customer_email", "user_email", "personal_data"):
+                origins.setdefault("private", False)
+        if target:
+            scopes[-1][target] = {k: touched or v for k, v in origins.items()} if method is None else {}
+        if method in LOG_METHODS and "credential" in origins and (touched or origins["credential"]):
+            hits.add("credential_to_log")
+        if method in methods and "group" in origins and ("private" in origins or method in ("sendInvoice", "send_invoice")):
+            if touched or origins["group"] or origins.get("private"):
+                hits.add("broad_delivery")
+
+    text = source.decode("utf-8-sig")
+    line, end, depth = 1, 0, 0
+    for count, match in enumerate(JS_TOKEN.finditer(text)):
+        if count >= 30000:
+            raise ValueError("Analysis budget exceeded")
+        gap = text.count("\n", end, match.start())
+        line += gap
+        end = match.end()
+        token = match.group()
+        if token.startswith(("//", "/*")):
+            line += token.count("\n")
+            continue
+        if (gap and not depth and statement and statement[-1] != "=") or token in (";", "{", "}"):
+            inspect()
+            statement.clear()
+            touched = False
+        if token == "{":
+            if len(scopes) >= 64 or len(scopes[-1]) > 512:
+                raise ValueError("Scope budget exceeded")
+            scopes.append(scopes[-1].copy())
+        elif token == "}":
+            if len(scopes) > 1:
+                scopes.pop()
+        elif token != ";":
+            statement.append(token)
+            touched |= line in changed
+            depth = max(0, depth + (token == "(") - (token == ")"))
+        line += token.count("\n")
+    inspect()
+    return hits
+
+
 def scan_flows(work, data):
     hits = set()
     partial = False
@@ -600,7 +704,8 @@ def scan_flows(work, data):
     count = 0
     for section in re.split(rb"(?m)^diff --git ", bytes(data))[1:]:
         header = section.split(b"\n@@ ", 1)[0]
-        if not re.search(rb'(?m)^\+\+\+ .*\.py"?\t?$', header):
+        language = re.search(rb'(?m)^\+\+\+ .*\.(py|[cm]?[jt]sx?)"?\t?$', header)
+        if not language:
             continue
         index = re.search(rb"(?m)^index [a-f0-9]+\.\.([a-f0-9]{40}|[a-f0-9]{64})(?: |$)", header)
         if not index:
@@ -621,7 +726,8 @@ def scan_flows(work, data):
                 changed.update(range(int(start), int(start) + int(amount or b"1")))
             if changed:
                 source = git(work, "--no-replace-objects", "cat-file", "blob", oid)
-                hits.update(python_flows(source, changed))
+                analyze = python_flows if language[1] == b"py" else javascript_flows
+                hits.update(analyze(source, changed))
         except (ValueError, SyntaxError, RecursionError, OSError, subprocess.SubprocessError):
             partial = True
     return hits, partial
@@ -656,7 +762,9 @@ def content_review(work, base, tip, level):
             text = re.sub(r"""\brole\s*=\s*["'][\w-]+["']""", "", text) if "<" in text else text
             words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
             words = re.sub("[^a-z0-9]+", " ", words.lower())
-            if OUTPUT_CALL.search(words) and SENSITIVE_OUTPUT.search(words):
+            # An ES module declaration alone does not transmit its arguments.
+            output = re.sub(r"^\s*export\s+(?=(?:default )?(?:async )?(?:function|interface|type|class)\b)", "", words)
+            if OUTPUT_CALL.search(output) and SENSITIVE_OUTPUT.search(words):
                 hits.add("sensitive_output")
             hits.update(k for k, rule in RULES.items() if rule.search(words))
     flows, incomplete = scan_flows(work, data)

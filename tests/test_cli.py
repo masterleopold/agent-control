@@ -581,6 +581,32 @@ echo '[{"check_runs":[{"name":"Claude Approvals","status":"completed","head_sha"
             self.assertEqual(result["candidate"], "critical" if code.startswith("log.") else "high")
             self.assertIn("sensitive_output", result["signals"])
 
+    def test_export_declaration_is_not_output(self):
+        key, work = self.start()
+        (work / "ui.ts").write_text("export function style(binding: TokenBinding) { return binding }")
+        self.commit(work, "ui.ts")
+        result = json.loads(self.cli("risk", key, "--explain"))
+        self.assertNotIn("sensitive_output", result["signals"])
+
+    def test_script_flows(self):
+        for filename, code, signal in (
+            ("worker.ts", "const value: string = req.cookies.get('session');\nlogger.debug(\n value);", "credential_to_log"),
+            ("worker.js", "const v = req.headers.cookie; const alias = v; console.log(alias)", "credential_to_log"),
+            ("worker.cts", "const v = req.headers.cookie; console.log(`value=${v}`)", "credential_to_log"),
+            ("worker.tsx", "const dest = org.allMembers; sendInvoice(dest, invoice)", "broad_delivery"),
+            ("worker.mjs", "let v = req.headers.cookie; v = 0; console.log(v); // log.info(password)", None),
+            ("worker.jsx", "if (password) console.log('cookie'); /* log.info(password) */", None),
+        ):
+            key, work = self.start()
+            (work / filename).write_text(code)
+            self.commit(work, filename)
+            result = json.loads(self.cli("risk", key, "--explain"))
+            self.assertEqual(result["scan"], "complete")
+            if signal:
+                self.assertIn(signal, result["signals"])
+            else:
+                self.assertNotIn("credential_to_log", result["signals"])
+
     def test_python_flows_and_deferred_labels(self):
         for code, signal in (
             ("def emit(x): log.debug(f'{x}')\nv = request.cookies.get('session')\nemit(v)", "credential_to_log"),
