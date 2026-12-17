@@ -30,6 +30,9 @@ with tempfile.TemporaryDirectory() as tmp:
     run("git", "-C", work, "add", "--", "total.txt")
     run("git", "-C", work, "-c", "user.name=Demo", "-c", "user.email=demo@example.invalid",
         "commit", "-qm", "test: simulate an incorrect total", "--", "total.txt")
+    decision = json.loads(control("risk", key))
+    if decision["risk"] != "medium" or decision["mode"] != "observe":
+        sys.exit("Unexpected risk assessment")
     test = "from pathlib import Path; raise SystemExit(Path('total.txt').read_text() != '100')"
     result = subprocess.run([sys.executable, cli, "verify", key, "--", sys.executable, "-c", test],
                             cwd=repo, env=env, capture_output=True)

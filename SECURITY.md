@@ -22,6 +22,12 @@ Guard requires a client that blocks on hook failures. Test missing IDs, unavaila
 
 Local policy, review labels, the watch lock and heartbeat are all under the same account. A heartbeat confirms recent monitor activity only. Check it from an independently scheduled process and alert on missing checks. The optional anchor file must be protected separately from both the log and the policy. Check its age and provenance before trusting it. A stale anchor cannot attest to changes after its recorded prefix.
 
+## Risk and signatures
+
+Use trusted Git history, client executables and OpenSSH binaries. Two different keys do not establish that two independent people hold them. Protect the policy and signing keys outside the agent account. Compare the manifest against an independently obtained diff before signing. Local signatures do not attest to who wrote the change, ran the tests or approved the remote pull request. A signature remains reusable for the same manifest. Review key rotation and revocation outside this CLI.
+
+Treat path-based classifications as fallible. Even documentation can affect a build, contain sensitive data or change agent instructions. Keep independent remote controls for publishing and deployment. The optional GitHub query reads check runs only. Check titles and display names do not authenticate a reviewer.
+
 ## Report a vulnerability
 
 [Report a vulnerability privately on GitHub](https://github.com/masterleopold/agent-control/security/advisories/new). Please keep security reports out of public issues and pull requests.

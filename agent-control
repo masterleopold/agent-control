@@ -2,6 +2,8 @@
 # Agent Control standalone CLI
 """Agent Control · A safety layer for AI agents."""
 import argparse
+import base64
+import statistics
 import contextlib
 import datetime
 import fcntl
@@ -19,7 +21,8 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
+LEVELS = ("low", "medium", "high", "critical")
 ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
 CLIENTS = {"codex": "codex", "claude": "claude"}
 PAUSE = ROOT / "paused"
@@ -121,6 +124,15 @@ def log(key, event, **fields):
 
 
 def valid_event(e):
+    if isinstance(e, dict) and e.get("event") in ("risk_assessed", "outcome"):
+        if (not isinstance(e.get("tip"), str) or not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", e["tip"])
+                or not isinstance(e.get("session"), str) or not re.fullmatch("[a-f0-9]{12}", e["session"])):
+            return False
+        if e["event"] == "outcome":
+            if any(type(e.get(k)) is not bool for k in ("incident", "reverted")):
+                return False
+        elif e.get("risk") not in LEVELS or e.get("mode") not in ("observe", "enforce"):
+            return False
     return (isinstance(e, dict) and isinstance(e.get("event"), str)
             and isinstance(e.get("ts"), int) and 0 <= e["ts"] < 32503680000
             and all(e.get(k) is None or isinstance(e[k], str)
@@ -155,8 +167,22 @@ def policy():
     if not os.path.lexists(POLICY):
         return {}
     cfg = json.loads(read_owned(POLICY), object_pairs_hook=unique_object)
-    if not isinstance(cfg, dict) or set(cfg) - {"deny_tools", "protected_dirs", "anchor_file", "require_check"}:
+    if not isinstance(cfg, dict) or set(cfg) - {"deny_tools", "protected_dirs", "anchor_file", "require_check", "risk_mode", "review_keys"}:
         raise ValueError("Invalid policy or unknown key")
+    if cfg.get("risk_mode", "observe") not in ("observe", "enforce"):
+        raise ValueError("Invalid risk_mode")
+    if "review_keys" in cfg:
+        keys = cfg["review_keys"]
+        if not isinstance(keys, dict) or set(keys) != {"submitter", "reviewer"}:
+            raise ValueError("Expected submitter and reviewer public keys")
+        for key in keys.values():
+            if not isinstance(key, str) or not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}", key):
+                raise ValueError("Expected an Ed25519 public key without a comment")
+            blob = base64.b64decode(key.split()[1], validate=True)
+            if not blob.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"):
+                raise ValueError("Invalid Ed25519 public key")
+        if keys["submitter"] == keys["reviewer"]:
+            raise ValueError("Use distinct keys for each role")
     if not isinstance(cfg.get("require_check", False), bool):
         raise ValueError("Expected a boolean require_check")
     for key in ("deny_tools", "protected_dirs"):
@@ -218,6 +244,11 @@ def measure(args):
     labels = json.loads(read_owned(args.reviews), object_pairs_hook=unique_object) if args.reviews else {}
     if not isinstance(labels, dict) or any(v not in ("confirmed", "false_positive") for v in labels.values()):
         raise ValueError("Invalid review labels")
+    outcomes = {}
+    held = {}
+    durations = []
+    classified = {}
+    predictions = {}
     flags = {}
     seen = set()
     for n, line in enumerate(raw.splitlines(), 1):
@@ -225,6 +256,21 @@ def measure(args):
         if not valid_event(event):
             raise ValueError("Invalid audit history")
         kind = event["event"]
+        session = event.get("session")
+        if kind == "risk_assessed":
+            classified[session] = event["risk"]
+            predictions[f"{n}:" + hashlib.sha256(line).hexdigest()] = dict(
+                risk=event["risk"], mode=event["mode"], session=session, tip=event["tip"])
+        elif kind == "outcome":
+            outcomes[session] = event
+        elif kind == "quarantine":
+            held.setdefault(session, event["ts"])
+        elif kind == "release":
+            held.pop(session, None)
+        elif kind == "recovered" and session in held:
+            duration = event["ts"] - held.pop(session)
+            if duration >= 0:
+                durations.append(duration)
         if kind in ("PreToolUse", "tool_denied") and event.get("call"):
             seen.add(f'{event["session"]}:{event["call"]}')
         if kind in ("tool_denied", "protected_path_blocked"):
@@ -234,7 +280,22 @@ def measure(args):
         raise ValueError("Review does not match current audit history")
     missing = len(expected - seen)
     false = sum(v == "false_positive" for v in labels.values())
-    print(json.dumps(dict(sha256=digest, expected=len(expected), missing=missing,
+    truth = json.loads(read_owned(args.risk_labels), object_pairs_hook=unique_object) if args.risk_labels else {}
+    if not isinstance(truth, dict) or truth.keys() - predictions.keys() or any(v not in LEVELS for v in truth.values()):
+        raise ValueError("Invalid risk labels or unknown assessment")
+    distances = [LEVELS.index(predictions[k]["risk"]) - LEVELS.index(v) for k, v in truth.items()]
+    evaluation = dict(labeled=len(truth), under=sum(d < 0 for d in distances),
+                      over=sum(d > 0 for d in distances),
+                      accuracy=distances.count(0) / len(distances) if distances else None)
+    observed = len(outcomes)
+    rates = {k: sum(e[k] for e in outcomes.values()) / observed if observed else None
+             for k in ("incident", "reverted")}
+    print(json.dumps(dict(outcomes=observed, outcome_fractions=rates,
+                          recovery_samples=len(durations),
+                          median_recovery_seconds=statistics.median(durations) if durations else None,
+                          risk_counts={k: list(classified.values()).count(k) for k in LEVELS},
+                          assessments=predictions, risk_evaluation=evaluation,
+                          sha256=digest, expected=len(expected), missing=missing,
                           missing_fraction=missing / len(expected) if expected else None,
                           reviewed=len(labels), false_positives=false, pending=len(flags)-len(labels),
                           false_fraction_of_reviewed=false / len(labels) if labels else None,
@@ -278,20 +339,86 @@ def watch(args):
         time.sleep(args.interval)
 
 
-def review_paths(work, base, tip, dirs):
-    # The output branch exposes intermediate commits, including merged sides.
+def review_paths(work, base, tip, cfg):
+    # A branch exposes intermediate commits, including merged sides.
     paths = git(work, "--no-replace-objects", "log", "--format=", "--name-only", "-z",
                 "--no-renames", "--root", "-m", base + ".." + tip, "--")
-    protected = False
+    dirs = (".github/workflows/", "migrations/", "src/auth/", "src/billing/") + tuple(
+        unicodedata.normalize("NFC", name).casefold() + "/" for name in cfg.get("protected_dirs", []))
+    reasons = set()
+    sensitive = {"auth", "authentication", "billing", "payments", "security", "credentials",
+                 "secrets", "privacy", "userdata", "customer-data", "user-data", "permissions"}
     for raw in paths.split(b"\0"):
+        if not raw:
+            continue
         path = unicodedata.normalize("NFC", os.fsdecode(raw)).casefold()
         name = path.rsplit("/", 1)[-1]
         if (name.endswith((".pem", ".key")) or name == ".env"
                 or (name.startswith(".env.") and name not in (".env.example", ".env.sample", ".env.template"))):
-            raise ValueError("Potential secret path in commit history. Review before creating a branch.")
-        if path.startswith((".github/workflows/", "migrations/", "src/auth/", "src/billing/") + dirs):
-            protected = True
-    return protected
+            reasons.add("secret_path")
+        if path.startswith(dirs):
+            reasons.add("protected_path")
+        if (path.startswith((".github/", ".claude/")) or name == "codeowners"
+                or sensitive.intersection(path.split("/")) or sensitive.intersection(re.split(r"[^a-z]+", path))):
+            reasons.add("sensitive_path")
+        if not name.endswith((".md", ".rst")):
+            reasons.add("implementation")
+    if "secret_path" in reasons:
+        level = "critical"
+    elif reasons.intersection(("sensitive_path", "protected_path")):
+        level = "high"
+    elif "implementation" in reasons:
+        level = "medium"
+    else:
+        level = "low"
+    return level, sorted(reasons)
+
+
+def assessment(folder, work, state, tip, cfg):
+    level, reasons = review_paths(work, state["base"], tip, cfg)
+    requirements = ["project_check"]
+    if level in ("medium", "high"):
+        requirements.extend(["submitter_signature", "reviewer_signature"])
+    if level == "high" or state.get("require_check") or cfg.get("require_check"):
+        requirements.append("explicit_approval")
+    if level == "critical":
+        requirements = ["block"]
+    fingerprint = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    return dict(version=1, session=folder.name, base=state["base"], tip=tip,
+                mode=cfg.get("risk_mode", "observe"), risk=level, reasons=reasons,
+                requirements=requirements, policy_sha256=fingerprint)
+
+
+def manifest(report):
+    return json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def signatures(report, cfg, args):
+    keys = cfg.get("review_keys")
+    if not keys or not args.submitter_sig or not args.reviewer_sig:
+        raise ValueError("Independent review requires two configured keys and both signatures")
+    with tempfile.TemporaryDirectory() as tmp:
+        allowed = Path(tmp) / "signers"
+        allowed.write_text("".join(f"{role} {key}\n" for role, key in keys.items()))
+        for role, path in (("submitter", args.submitter_sig), ("reviewer", args.reviewer_sig)):
+            sig = Path(tmp) / role
+            sig.write_bytes(read_owned(path))
+            subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", role,
+                            "-n", "agent-control-" + role, "-s", str(sig)],
+                           input=manifest(report).encode(), stdout=subprocess.DEVNULL, timeout=10, check=True)
+
+
+def github_checks(repo, tip):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*", repo):
+        raise ValueError("Specify OWNER/REPO")
+    endpoint = f"repos/{repo}/commits/{tip}/check-runs?per_page=100"
+    pages = json.loads(subprocess.check_output(["gh", "api", "--hostname", "github.com",
+                                               "--paginate", "--slurp", endpoint], timeout=30))
+    checks = [dict(name=c["name"], app=(c.get("app") or {}).get("slug"),
+                   status=c["status"], conclusion=c.get("conclusion"),
+                   title=(c.get("output") or {}).get("title"))
+              for page in pages for c in page["check_runs"] if c["head_sha"] == tip]
+    print(json.dumps(dict(repository=repo, tip=tip, advisory_only=True, checks=checks), indent=2))
 
 
 def health(rows, expect_hooks=False, anchor=None):
@@ -311,6 +438,7 @@ def health(rows, expect_hooks=False, anchor=None):
     observed = set()
     silent = {}
     checks = {}
+    risks = {}
     recovered = {}
     today = datetime.date.today()
     daily = {str(today - datetime.timedelta(days=n)): dict(events=0, hooks=0, failed_checks=0)
@@ -318,6 +446,8 @@ def health(rows, expect_hooks=False, anchor=None):
     for e in events:
         key = e.get("session")
         observed.add(key)
+        if e["event"] == "risk_assessed":
+            risks[key] = e
         if e["event"] in ("verification_started", "verified", "git_checked", "verification_failed"):
             checks[key] = e["event"]
         if e["event"] == "recovered" and e.get("target"):
@@ -361,7 +491,7 @@ def health(rows, expect_hooks=False, anchor=None):
             issues.append(row["phase"] + ": " + row["id"])
     return dict(integrity="matched" if events else "empty", sha256=digest, external_anchor=external,
                 anchor=f"{len(raw)}:{digest}" if events else None,
-                issues=issues, hooks=hooks, gaps=gaps, daily=daily, checks=checks, recovered=recovered,
+                issues=issues, hooks=hooks, gaps=gaps, daily=daily, risks=risks, checks=checks, recovered=recovered,
                 recent=events[-6:][::-1])
 
 
@@ -594,7 +724,8 @@ def verify(folder, command):
         print(tip)
 
 
-def finish(folder, approval, anchor):
+def finish(folder, args):
+    approval, anchor = args.approve, args.anchor
     with lock(folder / "lock"), lock(ROOT / "registry.lock", wait=True):
         state = load(folder)
         if state["phase"] == "finished":
@@ -610,15 +741,22 @@ def finish(folder, approval, anchor):
             raise ValueError(json.dumps(report))
         tip = checked_tip(work, state)
         cfg = policy()
-        dirs = tuple(unicodedata.normalize("NFC", name).casefold() + "/" for name in cfg.get("protected_dirs", []))
-        if review_paths(work, state["base"], tip, dirs) and approval != tip:
+        report = assessment(folder, work, state, tip, cfg)
+        log(folder.name, "risk_assessed", tip=tip, risk=report["risk"], mode=report["mode"])
+        enforce = report["mode"] == "enforce"
+        if report["risk"] == "critical":
+            raise ValueError("Potential secret path in commit history. Review before creating a branch.")
+        if ("protected_path" in report["reasons"] or (enforce and report["risk"] == "high")) and approval != tip:
             log(folder.name, "protected_path_blocked", tip=tip)
             raise ValueError("Protected path in history. Review the commit and pass --approve with its full ID")
-        if state.get("require_check") or cfg.get("require_check"):
+        if enforce or state.get("require_check") or cfg.get("require_check"):
             if not (folder / "verified").exists() or read_owned(folder / "verified") != tip.encode():
                 raise ValueError("Run verify with a project check for this commit")
-            if approval != tip:
+            if "explicit_approval" in report["requirements"] and approval != tip:
                 raise ValueError("Review the verified commit and pass --approve with its full ID")
+        if enforce and "reviewer_signature" in report["requirements"]:
+            signatures(report, cfg, args)
+            log(folder.name, "signatures_verified", tip=tip)
         if approval is not None:
             if approval != tip:
                 raise ValueError("Approval does not match HEAD")
@@ -833,6 +971,10 @@ article,.columns{padding-inline:12px}
         page += f'<p>{client} · <code>{row["id"]}</code>{change}</p>'
         if row.get("held"):
             page += '<p class="notice">Quarantined</p>'
+        risk = report.get("risks", {}).get(row["id"])
+        if risk:
+            label = f'Last assessment · {risk["risk"]} · {risk["mode"]} · {risk["tip"][:12]}'
+            page += f"<p>{html.escape(label)}</p>"
         for field in ("conflicts", "waiting", "branch"):
             if row.get(field):
                 value = row[field] if field == "branch" else ", ".join(row[field])
@@ -865,10 +1007,21 @@ def main():
     sub.add_parser("heartbeat").add_argument("--max-age", type=int, default=180)
     metrics = sub.add_parser("measure")
     metrics.add_argument("--expected", type=Path)
+    metrics.add_argument("--risk-labels", type=Path)
     metrics.add_argument("--reviews", type=Path)
     metrics.add_argument("--anchor")
+    github = sub.add_parser("github")
+    github.add_argument("id")
+    github.add_argument("--repo", required=True)
+    outcome = sub.add_parser("outcome")
+    outcome.add_argument("id")
+    outcome.add_argument("--incident", required=True, choices=("yes", "no"))
+    outcome.add_argument("--reverted", required=True, choices=("yes", "no"))
+    sub.add_parser("risk").add_argument("id")
     output = sub.add_parser("finish")
     output.add_argument("id")
+    output.add_argument("--submitter-sig", type=Path)
+    output.add_argument("--reviewer-sig", type=Path)
     output.add_argument("--approve", metavar="COMMIT")
     output.add_argument("--anchor")
     sub.add_parser("guard").add_argument("--deny-tool", action="append", default=[])
@@ -940,7 +1093,27 @@ def main():
     elif action == "resume":
         return run(job(args.id), args.client)
     elif action == "finish":
-        finish(job(args.id), args.approve, args.anchor)
+        finish(job(args.id), args)
+    elif action in ("risk", "github", "outcome"):
+        folder = job(args.id)
+        with lock(folder / "lock"):
+            state = load(folder)
+            if action == "outcome":
+                if state["phase"] != "finished" or not state.get("branch"):
+                    raise ValueError("Record outcomes only for finished changes")
+                log(folder.name, "outcome", tip=state["tip"], incident=args.incident == "yes",
+                    reverted=args.reverted == "yes")
+            elif action == "github":
+                tip = state["tip"] if state["phase"] == "finished" else oid(tree(folder, state))
+                if not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", tip):
+                    raise ValueError("Invalid tip")
+                github_checks(args.repo, tip)
+            else:
+                work = tree(folder, state)
+                tip = checked_tip(work, state)
+                report = assessment(folder, work, state, tip, policy())
+                log(folder.name, "risk_assessed", tip=tip, risk=report["risk"], mode=report["mode"])
+                print(manifest(report), end="")
     elif action == "cleanup":
         cleanup(job(args.id))
     elif action == "status":

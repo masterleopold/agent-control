@@ -181,6 +181,7 @@ Path('done').touch()
         self.assertFalse((Path(item["work"]) / "later").exists())
         self.assertEqual((work / "notes").read_text(), "unfinished")
         self.cli("finish", item["id"], fail=True)
+        self.assertEqual(json.loads(self.cli("measure"))["recovery_samples"], 1)
         new = Path(item["work"])
         (new / "notes").write_text("recovered")
         self.commit(new, "notes")
@@ -268,6 +269,7 @@ Path('done').touch()
         self.git(work, "mv", "fixture.KEY", ".gitignore")
         self.git(work, "commit", "-qm", "test: restore name", "--", ".gitignore", "fixture.KEY")
         tip = self.git(work, "rev-parse", "HEAD").decode().strip()
+        self.assertEqual(json.loads(self.cli("risk", key))["risk"], "critical")
         self.assertIn("secret path", self.cli("finish", key, "--approve", tip, fail=True))
         self.assertFalse(self.git(work, "branch", "--list", "agent-control/" + key))
 
@@ -400,6 +402,108 @@ Path('done').touch()
                 proc.terminate()
                 proc.wait(timeout=5)
         self.cli("heartbeat", fail=True)
+
+    def test_risk_observation_and_outcomes(self):
+        key, work = self.start()
+        (work / "service.py").write_text("pass")
+        self.commit(work, "service.py")
+        report = json.loads(self.cli("risk", key))
+        self.assertEqual((report["mode"], report["risk"]), ("observe", "medium"))
+        self.assertIn("Last assessment", Path(self.cli("dashboard").strip()).read_text())
+        self.cli("finish", key)
+        self.cli("outcome", key, "--incident", "yes", "--reverted", "yes")
+        self.cli("outcome", key, "--incident", "no", "--reverted", "yes")
+        metrics = json.loads(self.cli("measure"))
+        self.assertEqual(metrics["outcomes"], 1)
+        self.assertEqual(metrics["outcome_fractions"], {"incident": 0, "reverted": 1})
+        self.assertEqual(metrics["risk_counts"]["medium"], 1)
+        self.assertIsNone(metrics["median_recovery_seconds"])
+        self.assertIsNone(metrics["risk_evaluation"]["accuracy"])
+        labels = self.base / "risk.json"
+        labels.write_text(json.dumps({next(iter(metrics["assessments"])): "high"}))
+        evaluated = json.loads(self.cli("measure", "--risk-labels", labels))["risk_evaluation"]
+        self.assertEqual((evaluated["under"], evaluated["accuracy"]), (1, 0))
+
+    def test_build_files_require_review(self):
+        key, work = self.start()
+        (self.state / "policy.json").write_text('{"risk_mode":"enforce"}')
+        for name in ("requirements.txt", "CMakeLists.txt"):
+            (work / name).write_text("example")
+            self.commit(work, name)
+        self.assertEqual(json.loads(self.cli("risk", key))["risk"], "medium")
+        self.cli("verify", key, sys.executable, "-c", "pass")
+        self.assertIn("Independent review", self.cli("finish", key, fail=True))
+
+    def test_baseline_rejects_invalid_quality_evidence(self):
+        import hashlib
+        key, work = self.start()
+        (self.state / "audit.sha256").unlink()
+        tip = self.git(work, "rev-parse", "HEAD").decode().strip()
+        for extra in (dict(event="outcome", incident=2, reverted=False),
+                      dict(event="risk_assessed", risk="other", mode="observe"),
+                      dict(event="risk_assessed", risk="low", mode="off")):
+            raw = (json.dumps(dict(session=key, tip=tip, ts=1, **extra)) + "\n").encode()
+            (self.state / "audit.jsonl").write_bytes(raw)
+            self.cli("baseline", "--trust-sha256", hashlib.sha256(raw).hexdigest(), fail=True)
+
+    def test_enforced_documentation_check(self):
+        key, work = self.start()
+        (self.state / "policy.json").write_text('{"risk_mode":"enforce"}')
+        (work / "README.md").write_text("docs")
+        self.commit(work, "README.md")
+        self.assertEqual(json.loads(self.cli("risk", key))["risk"], "low")
+        self.cli("finish", key, fail=True)
+        self.cli("verify", key, sys.executable, "-c", "pass")
+        self.cli("finish", key)
+
+    def test_enforced_review_is_bound_to_role_and_commit(self):
+        key, work = self.start()
+        keys = {}
+        for role in ("submitter", "reviewer"):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.base / role)],
+                           env=self.env, check=True)
+            keys[role] = " ".join((self.base / (role + ".pub")).read_text().split()[:2])
+        policy = self.state / "policy.json"
+        policy.write_text(json.dumps(dict(risk_mode="enforce", review_keys=dict(keys, reviewer=keys["submitter"]))))
+        self.cli("risk", key, fail=True)
+        policy.write_text(json.dumps(dict(risk_mode="enforce", review_keys=keys)))
+        (work / "billing.py").write_text("pass")
+        self.commit(work, "billing.py")
+        def sign():
+            data = self.cli("risk", key)
+            self.assertEqual(json.loads(data)["risk"], "high")
+            for role in keys:
+                signed = subprocess.check_output(["ssh-keygen", "-Y", "sign", "-f", str(self.base / role),
+                                                  "-n", "agent-control-" + role], input=data.encode(), env=self.env)
+                (self.base / (role + ".sig")).write_bytes(signed)
+            return json.loads(data)["tip"]
+        tip = sign()
+        self.cli("verify", key, sys.executable, "-c", "pass")
+        sigs = ["--submitter-sig", self.base / "submitter.sig", "--reviewer-sig", self.base / "reviewer.sig"]
+        self.cli("finish", key, "--approve", tip, fail=True)
+        self.cli("finish", key, "--approve", tip, *sigs[:-1], sigs[1], fail=True)
+        self.cli("finish", key, *sigs, fail=True)
+        (work / "billing.py").write_text("pass\n")
+        self.commit(work, "billing.py")
+        self.cli("verify", key, sys.executable, "-c", "pass")
+        new = self.git(work, "rev-parse", "HEAD").decode().strip()
+        self.cli("finish", key, "--approve", new, *sigs, fail=True)
+        self.assertEqual(sign(), new)
+        self.cli("finish", key, "--approve", new, *sigs)
+
+    def test_github_advisory_is_read_only(self):
+        key, work = self.start()
+        tip = self.git(work, "rev-parse", "HEAD").decode().strip()
+        stub = self.bin / "gh"
+        stub.write_text("""#!/bin/sh
+test "$1" = api && test "$6" = "repos/sample/app/commits/TIP/check-runs?per_page=100" || exit 3
+echo '[{"check_runs":[{"name":"Claude Approvals","status":"completed","head_sha":"TIP","conclusion":"success","output":{"title":"(observe mode) Waiting"}}]}]'
+""".replace("TIP", tip))
+        stub.chmod(0o755)
+        result = json.loads(self.cli("github", key, "--repo", "sample/app"))
+        self.assertTrue(result["advisory_only"])
+        self.assertIn("observe mode", result["checks"][0]["title"])
+        self.cli("github", key, "--repo", "sample/../app", fail=True)
 
     def test_path_validation(self):
         self.cli("status", "../outside", fail=True)

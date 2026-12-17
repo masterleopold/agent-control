@@ -8,7 +8,7 @@ What happens when a coding agent makes a mistake? Agent Control helps you check 
 
 The local CLI works with Codex and Claude Code. You can use it with a single agent or several. Git worktrees keep edits separate and a human decides what to merge.
 
-**Preview · 0.4.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
+**Preview · 0.5.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
 
 This independent CLI shares a name with [agentcontrol/agent-control](https://github.com/agentcontrol/agent-control). This preview uses the local installer below and has no published package.
 
@@ -123,7 +123,41 @@ Both inputs are optional account-owned files. The output covers the current log.
 - `reviews.json` maps the exact keys under `flags` to `"confirmed"` or `"false_positive"`. Each key binds a line number and the digest of that event. Unknown keys are rejected. The false fraction counts false alerts among reviewed alerts only. Pending decisions are shown separately. This cannot estimate the proportion of all safe actions that would trigger an alert.
 - A missing denominator yields JSON `null`. The tool never approves changes or relaxes controls based on these figures.
 
+## Observe risk before enforcing review
+
+Run `"$AC" risk ID` on a clean, committed worktree to see the session, base, tip, policy digest, risk and proposed requirements. The dashboard shows the last assessment with its commit. Reassess after changes. Finish always recomputes the decision. The default `risk_mode` is `observe`. Existing holds, required checks, approvals for protected paths and blocks for potential secret paths remain active.
+
+The classifier uses file paths across the commit range, including intermediate changes. The highest matched level wins. It cannot understand the purpose or consequences of code. The table describes the additional rules when the local policy sets `"risk_mode": "enforce"`.
+
+| Level | Typical match | Required for handoff in enforce mode |
+| --- | --- | --- |
+| Low | Only Markdown or reStructuredText outside sensitive paths, or no changes | Passing project command on this commit |
+| Medium | Other changes, including tests, dependencies and build files | Passing project command and separate submitter and reviewer signatures |
+| High | Protected paths, GitHub or Claude configuration, CODEOWNERS, or sensitive terms such as auth, billing and security | Medium requirements plus explicit approval of the tip |
+| Critical | Potential secret paths listed below | Blocked even with signatures and approval |
+
+An existing `require_check` policy or session flag also requires explicit approval at low and medium levels. Critical changes have no override. Avoid using these heuristics alone to decide which changes can reach production.
+
+### Review with separate keys
+
+Use OpenSSH with `ssh-keygen -Y` for signing and verification. In the local policy, add `review_keys` with two properties named `submitter` and `reviewer`. Each value must be a different Ed25519 public key in `ssh-ed25519 BASE64` format without the trailing comment. Keep private keys outside the store and under separate custody. Without both public keys and both valid signatures, medium and high handoffs in enforce mode are refused.
+
+1. Set the policy before assessment. Run the project check and save the exact output of `"$AC" risk ID > assessment.json` **outside** the worktree. Inspect the diff and review all commits from the base through the tip. Have each signer independently verify the manifest, repository and policy against trusted evidence.
+2. The submitter signs on their own machine with `ssh-keygen -Y sign -f /path/to/submitter-key -n agent-control-submitter < assessment.json > submitter.sig`.
+3. The reviewer signs the same bytes independently with `ssh-keygen -Y sign -f /path/to/reviewer-key -n agent-control-reviewer < assessment.json > reviewer.sig`.
+4. Return the two detached signatures to the operator. Use `"$AC" finish ID --submitter-sig submitter.sig --reviewer-sig reviewer.sig --approve FULL_COMMIT_ID`. Change the tip or effective policy and the original signatures no longer match.
+
+Signatures attest to the manifest, not the test output. The operator controls the store and can bypass this local workflow. Use remote protections for accountable review.
+
+### Evaluate classification and outcomes
+
+Run `"$AC" measure` and inspect `assessments`. Have a reviewer independently assign one of `low`, `medium`, `high` or `critical` to sampled assessment keys. Provide the resulting JSON object to `"$AC" measure --risk-labels labels.json`. The output counts underestimates and overestimates and reports accuracy across labeled events. Risk counts use the latest assessment per session. Repeated assessments can influence the sample, so select one per reviewed change.
+
+After the observation period for a finished branch, record outcomes explicitly, for example `"$AC" outcome ID --incident no --reverted yes`. A later entry corrects the previous one for that session. Use a consistent window and avoid counting unmerged branches as successful deployments. Measure reports incident and revert fractions over labeled sessions and the median seconds from quarantine to the first recovery before release. Recovery here means rebuilding a worktree, not restoring a production service. No outcome is inferred from missing data. Compare successive reports before changing enforcement. No thresholds or approval rules change automatically.
+
 ## Local checks and pull request review
+
+Run `"$AC" github ID --repo OWNER/REPO` to read GitHub.com check runs for the exact worktree or finished commit via an authenticated GitHub CLI with pagination support. This sends the repository name and commit ID to GitHub. It reports check titles, including Claude Approvals when present. Treat all results as advisory. An empty list gives no approval evidence. A successful check may reflect observation only and does not satisfy local signature requirements.
 
 A local handoff produces a branch. It does not merge a pull request or establish the identity of a reviewer. Keep required tests and human review rules on the remote. For teams evaluating [Claude Approvals](https://code.claude.com/docs/en/approvals), decide separately which changes require a reviewer other than the author. Agent Control does not enable that service, install a GitHub App or modify repository rules.
 
