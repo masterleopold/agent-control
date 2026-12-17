@@ -8,7 +8,7 @@ What happens when a coding agent makes a mistake? Agent Control helps you check 
 
 The local CLI works with Codex and Claude Code. You can use it with a single agent or several. Git worktrees keep edits separate and a human decides what to merge.
 
-**Preview · 0.7.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
+**Preview · 0.8.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
 
 This independent CLI shares a name with [agentcontrol/agent-control](https://github.com/agentcontrol/agent-control). This preview uses the local installer below and has no published package.
 
@@ -163,7 +163,9 @@ The scanner skips binary content and lines over 16 KiB, marking the assessment p
 
 Start in observe mode. Export the review queue outside the repository with `"$AC" measure --blind > queue.json`. Only share this file with trusted reviewers. It contains opaque event keys, session IDs, starting commits and proposed tips. Older events may have a null base. Supply the repository and missing base separately. The export omits predictions and keeps the first assessment of each session and commit. Reviewers should inspect the full history independently before seeing the model or rule output.
 
-Create a JSON object mapping each reviewed event key to `low`, `medium`, `high` or `critical`. Leave unreviewed keys out. Run `"$AC" measure --risk-labels labels.json` for coverage, pending count, underestimates, overestimates and accuracy. Only the first assessment key for each session and tip is accepted, even if the policy changed later. When upgrading, match older labels to the exported queue and review any changed context before reusing a label. Risk counts use the latest assessment per session. Multiple commits from one task can still be correlated. For enforcement decisions, select representative independent changes across levels and record who evaluated them. Keep historical replays and model judgments separate from live human reviews.
+For Python, the advisory scan also follows simple assignments and one level of same-file helper calls. A credential reaching a logger suggests Critical. Sending an invoice to a broad group suggests at least High. It checks changed statements against the committed file, including unchanged sources. It can miss branches, indirect calls and cross-file flows. A complete scan means the checks ran, with no guarantee of safety.
+
+Create a JSON object mapping each reviewed event key to `low`, `medium`, `high` or `critical`. Use `deferred` for a human decision on hold. Deferred cases are counted separately and excluded from scores and pending counts. Leave unreviewed keys out. Run `"$AC" measure --risk-labels labels.json` for coverage, pending count, underestimates, overestimates and accuracy. Only the first assessment key for each session and tip is accepted, even if the policy changed later. When upgrading, match older labels to the exported queue and review any changed context before reusing a label. Risk counts use the latest assessment per session. Multiple commits from one task can still be correlated. For enforcement decisions, select representative independent changes across levels and record who evaluated them. Keep historical replays and model judgments separate from live human reviews.
 
 For an independent AI comparison, have a separate reviewer assess the same commits without seeing predictions. Supply AI decisions in a second file using the same queue keys. The CLI reads these files locally. It does not call a model or transmit your changes.
 

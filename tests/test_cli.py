@@ -578,8 +578,37 @@ echo '[{"check_runs":[{"name":"Claude Approvals","status":"completed","head_sha"
             (work / "worker.py").write_text(code)
             self.commit(work, "worker.py")
             result = json.loads(self.cli("risk", key, "--explain"))
-            self.assertEqual(result["candidate"], "high")
+            self.assertEqual(result["candidate"], "critical" if code.startswith("log.") else "high")
             self.assertIn("sensitive_output", result["signals"])
+
+    def test_python_flows_and_deferred_labels(self):
+        for code, signal in (
+            ("def emit(x): log.debug(f'{x}')\nv = request.cookies.get('session')\nemit(v)", "credential_to_log"),
+            ("dest = org.all_members\nsend_invoice(dest, invoice)", "broad_delivery"),
+            ("v = request.cookies['session']\nv = 0\nlog.debug(v)", None),
+        ):
+            key, work = self.start()
+            (work / "worker.py").write_text(code)
+            self.commit(work, "worker.py")
+            result = json.loads(self.cli("risk", key, "--explain"))
+            if signal:
+                self.assertIn(signal, result["signals"])
+            else:
+                self.assertNotIn("credential_to_log", result["signals"])
+        keys = list(json.loads(self.cli("measure", "--blind")))
+        labels = self.base / "human.json"
+        labels.write_text(json.dumps(dict.fromkeys(keys, "deferred")))
+        report = json.loads(self.cli("measure", "--risk-labels", labels))["risk_evaluation"]
+        self.assertEqual((report["pending"], report["deferred"], report["labeled"]), (0, 3, 0))
+        self.assertIsNone(report["accuracy"])
+
+    def test_invalid_python_is_partial(self):
+        key, work = self.start()
+        (work / "worker.py").write_text("def broken(")
+        self.commit(work, "worker.py")
+        result = json.loads(self.cli("risk", key, "--explain"))
+        self.assertEqual(result["scan"], "partial")
+        self.assertIsNone(result["candidate"])
 
     def test_partial_patch_is_not_scored(self):
         key, work = self.start()

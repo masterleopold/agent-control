@@ -41,3 +41,5 @@ Include the affected commit or version, your OS, Python and Git versions, the im
 Inspect the source or compare the archive with a trusted copy. The installer's embedded digest helps prevent accidental replacement of local edits. Anyone able to change the program can also replace its digest. Keep your executable and state directories private, use trusted entries in PATH and avoid running the CLI as an administrator.
 
 Review every commit before sharing an output branch. Finish retains intermediate commits, including any files that were added and later removed. The hook accepts only the documented event types and records a digest of the call identifier. It does not authenticate the sender. Treat events as local diagnostics.
+
+The advisory Python scan parses committed source without importing it. It inspects up to 24 Python file revisions, 256 KiB each and 2 MiB total, with a 30,000-node limit per syntax tree. Parse errors and exceeded limits yield incomplete evidence. The scan cannot verify recipient authorization or prove that a value has been sanitized.

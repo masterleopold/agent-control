@@ -2,6 +2,8 @@
 # Agent Control standalone CLI
 """Agent Control · A safety layer for AI agents."""
 import argparse
+import ast
+import bisect
 import base64
 import statistics
 import contextlib
@@ -22,7 +24,7 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 LEVELS = ("low", "medium", "high", "critical")
 ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
 CLIENTS = {"codex": "codex", "claude": "claude"}
@@ -137,7 +139,7 @@ def valid_event(e):
                 return False
             if (e["scan"] not in ("complete", "partial", "unavailable")
                     or not isinstance(e.get("signals"), list)
-                    or any(not isinstance(k, str) or k not in SIGNALS and k != "sensitive_output" for k in e["signals"])
+                    or any(not isinstance(k, str) or k not in SIGNALS and k not in FLOW_SIGNALS and k != "sensitive_output" for k in e["signals"])
                     or (e.get("candidate") not in LEVELS if e["scan"] == "complete" else e.get("candidate") is not None)):
                 return False
         if "reasons" in e and (not isinstance(e["reasons"], list) or any(
@@ -253,9 +255,9 @@ def collect_prediction(predictions, samples, n, line, event):
 
 
 def evaluate(predictions, samples, args):
-    def labels(path):
+    def labels(path, allowed=LEVELS):
         data = json.loads(read_owned(path), object_pairs_hook=unique_object) if path else {}
-        if not isinstance(data, dict) or data.keys() - set(samples.values()) or any(v not in LEVELS for v in data.values()):
+        if not isinstance(data, dict) or data.keys() - set(samples.values()) or any(v not in allowed for v in data.values()):
             raise ValueError("Expected a valid risk label for the first assessment of each session and commit")
         return data
 
@@ -264,10 +266,11 @@ def evaluate(predictions, samples, args):
                     over=sum(d > 0 for d in distances),
                     accuracy=distances.count(0) / len(distances) if distances else None)
 
-    truth = labels(args.risk_labels)
+    provided = labels(args.risk_labels, (*LEVELS, "deferred"))
+    truth = {k: v for k, v in provided.items() if v != "deferred"}
     ai = labels(args.ai_labels)
     result = scores([LEVELS.index(predictions[k]["risk"]) - LEVELS.index(v) for k, v in truth.items()])
-    result.update(samples=len(samples), pending=len(samples) - len(truth),
+    result.update(samples=len(samples), pending=len(samples) - len(provided), deferred=len(provided) - len(truth),
                   coverage=len(truth) / len(samples) if samples else None)
     complete = {k for k in samples.values() if predictions[k]["scan"] == "complete" and predictions[k]["candidate"] in LEVELS}
     paired = complete.intersection(truth)
@@ -446,7 +449,7 @@ def patch(work, base, tip):
     # Bound memory and wait time without writing source to the state directory.
     cmd = git_command(work, "--no-replace-objects", "log", "--format=", "-p", "-m", "--root",
                       "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0",
-                      "--src-prefix=a/", "--dst-prefix=b/", base + ".." + tip, "--")
+                      "--full-index", "--src-prefix=a/", "--dst-prefix=b/", base + ".." + tip, "--")
     deadline = time.monotonic() + 15
     data = bytearray()
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=clean_env()) as proc:
@@ -464,6 +467,164 @@ def patch(work, base, tip):
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+FLOW_SIGNALS = {"credential_to_log", "broad_delivery"}
+CREDENTIAL = re.compile(r"(?:^|_)(?:cookies?|password|secret|access_token|session_token|api_key|authorization)$", re.I)
+LOG_METHODS = {"debug", "info", "warning", "warn", "error", "critical", "exception", "log", "trace"}
+
+
+def call_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def python_flows(source, changed):
+    # Track value origins within one lexical scope. A helper can return an
+    # origin or pass one of its parameters to a logger.
+    tree = ast.parse(source.decode("utf-8-sig"))
+    if sum(1 for _ in ast.walk(tree)) > 30000:
+        raise ValueError("Analysis budget exceeded")
+    hits = set()
+    helpers = {}
+    credential = "<credential>"
+    group = "<group>"
+    private = "<private>"
+
+    lines = sorted(changed)
+
+    def changed_node(node):
+        index = bisect.bisect_left(lines, node.lineno)
+        return index < len(lines) and lines[index] <= node.end_lineno
+
+    def scope(body, params, summarize=False):
+        values = {name: {name: False} for name in params}
+        returns, logged = {}, {}
+
+        def merge(target, other, touched=False):
+            for key, flag in other.items():
+                target[key] = target.get(key, False) or flag or touched
+
+        def origin(name):
+            name = re.sub(r"([a-z])([A-Z])", r"\1_\2", name).lower()
+            if CREDENTIAL.search(name):
+                return {credential: False}
+            if name in ("all_members", "all_users", "everyone", "organization_members"):
+                return {group: False}
+            if name in ("invoice", "customer_email", "user_email", "personal_data"):
+                return {private: False}
+            return {}
+
+        def expression(node):
+            if isinstance(node, ast.Name):
+                return values.get(node.id, origin(node.id))
+            if isinstance(node, ast.Attribute):
+                return origin(node.attr)
+            if isinstance(node, ast.Subscript):
+                if isinstance(node.slice, ast.Constant):
+                    return origin(str(node.slice.value)) or expression(node.value)
+                return expression(node.value)
+            if isinstance(node, ast.Call):
+                name = call_name(node.func)
+                args = [expression(arg) for arg in node.args]
+                kwargs = {kw.arg: expression(kw.value) for kw in node.keywords}
+                inputs = {}
+                for arg in [*args, *kwargs.values()]:
+                    merge(inputs, arg)
+                touched = changed_node(node)
+                if name in ("notify", "send", "broadcast", "publish", "send_invoice"):
+                    if group in inputs and (private in inputs or name == "send_invoice") and (touched or any(inputs.values())):
+                        hits.add("broad_delivery")
+                if name == "print" or name in LOG_METHODS:
+                    merge(logged, inputs, touched)
+                    return {}
+                if name == "get" and isinstance(node.func, ast.Attribute):
+                    field = origin(call_name(node.func.value))
+                    if node.args and isinstance(node.args[0], ast.Constant):
+                        return origin(str(node.args[0].value)) or field
+                    return field
+                if not summarize and isinstance(node.func, ast.Name) and name in helpers:
+                    names, result, sinks = helpers[name]
+                    bound = dict(zip(names, args))
+                    bound.update(kwargs)
+                    def substitute(mapping):
+                        out = {}
+                        for key, flag in mapping.items():
+                            merge(out, bound.get(key, {key: False}), flag or touched)
+                        return out
+                    merge(logged, substitute(sinks))
+                    return substitute(result)
+                if name in ("str", "repr", "format", "dumps"):
+                    return inputs
+                return origin(name)
+            if isinstance(node, (ast.JoinedStr, ast.FormattedValue, ast.BinOp, ast.Tuple, ast.List, ast.Dict)):
+                out = {}
+                for child in ast.iter_child_nodes(node):
+                    merge(out, expression(child))
+                return out
+            return {}
+
+        for stmt in body:
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                result = {}
+                merge(result, expression(stmt.value), changed_node(stmt))
+                for target in stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]:
+                    if isinstance(target, ast.Name):
+                        values[target.id] = result
+            elif isinstance(stmt, ast.Expr):
+                expression(stmt.value)
+            elif isinstance(stmt, ast.Return):
+                merge(returns, expression(stmt.value), changed_node(stmt))
+        if logged.get(credential):
+            hits.add("credential_to_log")
+        return returns, logged
+
+    functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    for func in tree.body:
+        if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names = [arg.arg for arg in func.args.posonlyargs + func.args.args]
+            helpers[func.name] = (names, *scope(func.body, names, True))
+    scope(tree.body, [])
+    for func in functions:
+        scope(func.body, [])
+    return hits
+
+
+def scan_flows(work, data):
+    hits = set()
+    partial = False
+    budget = 2 * 1024 * 1024
+    count = 0
+    for section in re.split(rb"(?m)^diff --git ", bytes(data))[1:]:
+        header = section.split(b"\n@@ ", 1)[0]
+        if not re.search(rb'(?m)^\+\+\+ .*\.py"?\t?$', header):
+            continue
+        index = re.search(rb"(?m)^index [a-f0-9]+\.\.([a-f0-9]{40}|[a-f0-9]{64})(?: |$)", header)
+        if not index:
+            partial = True
+            continue
+        count += 1
+        if count > 24:
+            return hits, True
+        oid = index[1].decode()
+        try:
+            size = int(git(work, "--no-replace-objects", "cat-file", "-s", oid))
+            if size > min(budget, 256 * 1024):
+                partial = True
+                continue
+            budget -= size
+            changed = set()
+            for start, amount in re.findall(rb"(?m)^@@ -[0-9,]+ \+([0-9]+)(?:,([0-9]+))? @@", section):
+                changed.update(range(int(start), int(start) + int(amount or b"1")))
+            if changed:
+                source = git(work, "--no-replace-objects", "cat-file", "blob", oid)
+                hits.update(python_flows(source, changed))
+        except (ValueError, SyntaxError, RecursionError, OSError, subprocess.SubprocessError):
+            partial = True
+    return hits, partial
 
 
 def content_review(work, base, tip, level):
@@ -498,7 +659,12 @@ def content_review(work, base, tip, level):
             if OUTPUT_CALL.search(words) and SENSITIVE_OUTPUT.search(words):
                 hits.add("sensitive_output")
             hits.update(k for k, rule in RULES.items() if rule.search(words))
+    flows, incomplete = scan_flows(work, data)
+    hits.update(flows)
+    partial |= incomplete
     candidate = "high" if hits and level in ("low", "medium") else level
+    if "credential_to_log" in flows:
+        candidate = "critical"
     return dict(candidate=None if partial else candidate, signals=sorted(hits),
                 scan="partial" if partial else "complete")
 
@@ -1074,6 +1240,8 @@ article,.columns{padding-inline:12px}
         page += '<h2>Risk evaluation</h2><div class="sessions">'
         page += f'<div class="line">Labeled changes<span>{evaluation["labeled"]} / {evaluation["samples"]}</span></div>'
         page += f'<div class="line">Complete scans<span>{evaluation["complete"]} / {evaluation["samples"]}</span></div>'
+        if evaluation["deferred"]:
+            page += f'<div class="line">Deferred reviews<span>{evaluation["deferred"]}</span></div>'
         for key, title in (("risk", "Paths"), ("candidate", "Paths + changes"), ("ai", "AI review")):
             score = evaluation["comparison"].get(key)
             if score is None:
