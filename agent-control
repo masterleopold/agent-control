@@ -24,7 +24,7 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 LEVELS = ("low", "medium", "high", "critical")
 ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
 CLIENTS = {"codex": "codex", "claude": "claude"}
@@ -470,7 +470,7 @@ def patch(work, base, tip):
 
 
 FLOW_SIGNALS = {"credential_to_log", "broad_delivery"}
-CREDENTIAL = re.compile(r"(?:^|_)(?:cookies?|password|secret|access_token|session_token|api_key|authorization)$", re.I)
+CREDENTIAL = re.compile(r"(?:^|_)(?:cookies?|password|secret|access_token|refresh_token|id_token|bearer_token|session_token|api_key|authorization)$", re.I)
 LOG_METHODS = {"debug", "info", "warning", "warn", "error", "critical", "exception", "log", "trace"}
 
 
@@ -735,6 +735,20 @@ def scan_flows(work, data):
     return hits, partial
 
 
+# Ignore only known accessibility roles in UI syntax. An unrelated '<'
+# comparison on the same line must never hide an assignment to user.role.
+UI_ROLE = r"""["'](?:alert|button|checkbox|dialog|heading|img|link|list|listitem|menu|menuitem|navigation|option|radio|region|row|tab|table|textbox)["']"""
+UI_ROLE_QUERY = re.compile(r"\b(?:get|find|query)(?:All)?ByRole\s*\(\s*" + UI_ROLE + r"(?=\s*[,)])")
+UI_ROLE_SELECTOR = re.compile(r"""(?<=["'`])""" + r"\[\s*role\s*=\s*" + UI_ROLE + r"\s*\]")
+UI_ROLE_ATTRIBUTE = re.compile(r"\srole\s*=\s*" + UI_ROLE)
+
+
+def strip_ui_roles(text):
+    text = UI_ROLE_QUERY.sub("(", text)
+    text = UI_ROLE_SELECTOR.sub(" ", text)
+    return re.sub(r"<[A-Za-z][^<>{}]*>", lambda m: UI_ROLE_ATTRIBUTE.sub(" ", m[0]), text)
+
+
 def content_review(work, base, tip, level):
     try:
         data = patch(work, base, tip)
@@ -760,8 +774,7 @@ def content_review(work, base, tip, level):
             text = line[1:].decode("utf-8", "replace").strip()
             if not text or text.startswith(("#", "//", "/*", "* ")) or not re.search(r"[()=:{}]|\b(?:drop|delete|grant|revoke|truncate|chmod|chown|sudo)\s", text, re.I):
                 continue
-            # ARIA roles describe presentation, not access rights.
-            text = re.sub(r"""\brole\s*=\s*["'][\w-]+["']""", "", text) if "<" in text else text
+            text = strip_ui_roles(text)
             words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
             words = re.sub("[^a-z0-9]+", " ", words.lower())
             # An ES module declaration alone does not transmit its arguments.

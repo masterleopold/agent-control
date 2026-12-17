@@ -655,6 +655,36 @@ echo '[{"check_runs":[{"name":"Claude Approvals","status":"completed","head_sha"
         metrics = json.loads(self.cli("measure"))
         self.assertEqual(metrics["risk_evaluation"]["complete"], 0)
 
+    def test_advisory_review_matrix(self):
+        cases = (
+            ("ts", 'const dialog = page.getByRole("dialog");', "medium"),
+            ("js", """screen.queryByRole('button', {name: 'Save'})""", "medium"),
+            ("tsx", """expect(selector).toBe('[role="listitem"]')""", "medium"),
+            ("jsx", '<span role="img">Example</span>', "medium"),
+            ("ts", 'page.getByRole("dialog"); user.role = "owner";', "high"),
+            ("ts", 'if (count < 2) user.role = "owner";', "high"),
+            ("js", 'getByRole("admin")', "high"),
+            ("js", 'const [role = "button"] = values;', "high"),
+            ("js", 'console.log(response.bearerToken)', "critical"),
+            ("ts", 'if (!authorize(user)) return;', "high"),
+            ("js", 'charge(customer, total)', "high"),
+            ("py", 'send_invoice(org.all_members, invoice)', "high"),
+            ("js", 'unlinkSync(path)', "high"),
+            ("ts", 'const v = response.refreshToken; console.warn(v)', "critical"),
+            ("py", 'value = row["id_token"]\nlogger.info(value)', "critical"),
+            ("js", 'const key = request.headers.authorization; console.log(key)', "critical"),
+            ("py", 'v = request.cookies["session"]\nlogger.debug(v)', "critical"),
+        )
+        for suffix, source, expected in cases:
+            with self.subTest(source=source):
+                key, work = self.start()
+                filename = "worker." + suffix
+                (work / filename).write_text(source)
+                self.commit(work, filename)
+                review = json.loads(self.cli("risk", key, "--explain"))
+                self.assertEqual(review["risk"], "medium")
+                self.assertEqual(review["candidate"], expected)
+
     def test_paired_evaluation_and_ui_roles(self):
         key, work = self.start()
         labels = self.base / "labels.json"

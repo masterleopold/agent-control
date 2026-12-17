@@ -8,7 +8,7 @@ What happens when a coding agent makes a mistake? Agent Control helps you check 
 
 The local CLI works with Codex and Claude Code. You can use it with a single agent or several. Git worktrees keep edits separate and a human decides what to merge.
 
-**Preview · 0.9.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
+**Preview · 0.10.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
 
 This independent CLI shares a name with [agentcontrol/agent-control](https://github.com/agentcontrol/agent-control). This preview uses the local installer below and has no published package.
 
@@ -166,6 +166,8 @@ Start in observe mode. Export the review queue outside the repository with `"$AC
 For Python, the advisory scan also follows simple assignments and one level of same-file helper calls. A credential reaching a logger suggests Critical. Sending an invoice to a broad group suggests at least High. It checks changed statements against the committed file, including unchanged sources. It can miss branches, indirect calls and cross-file flows. A complete scan means the checks ran, with no guarantee of safety.
 
 For JavaScript and TypeScript (including JSX, TSX and module variants), the scanner tracks simple local aliases, typed declarations and direct template substitutions in calls such as `console.log(value)` and `sendInvoice(group, invoice)`. This token-based check can misread regular expressions, JSX, nested scopes or sanitizers. It can miss destructuring, multiple calls in a statement and indirect flows. No Node runtime is required.
+
+Credential names include refresh tokens, ID tokens and bearer tokens. Common accessibility roles in markup, selectors and queries such as `getByRole("dialog")` are excluded from the authorization heuristic. A role assignment elsewhere on the line still counts. Deletion calls in test files remain visible because the scanner cannot establish that their targets are disposable.
 
 Create a JSON object mapping each reviewed event key to `low`, `medium`, `high` or `critical`. Use `deferred` for a human decision on hold. Deferred cases are counted separately and excluded from scores and pending counts. Leave unreviewed keys out. Run `"$AC" measure --risk-labels labels.json` for coverage, pending count, underestimates, overestimates and accuracy. Only the first assessment key for each session and tip is accepted, even if the policy changed later. When upgrading, match older labels to the exported queue and review any changed context before reusing a label. Risk counts use the latest assessment per session. Multiple commits from one task can still be correlated. For enforcement decisions, select representative independent changes across levels and record who evaluated them. Keep historical replays and model judgments separate from live human reviews.
 
