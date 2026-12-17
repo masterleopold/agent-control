@@ -9,7 +9,7 @@ import tempfile
 cli = Path(__file__).resolve().with_name("agent-control")
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
-    repo = root / "sample"
+    repo = root / "checkout-api"
     repo.mkdir()
     env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
     env.update(HOME=tmp, AGENT_CONTROL_HOME=str(root / "state"),
@@ -24,14 +24,26 @@ with tempfile.TemporaryDirectory() as tmp:
     run("git", "init", "-q")
     run("git", "-c", "user.name=Demo", "-c", "user.email=demo@example.invalid",
         "commit", "--allow-empty", "-qm", "test: create local demo")
-    for client in ("codex", "claude"):
-        item = json.loads(control("start", "--client", client))
-        (Path(item["work"]) / "notes.txt").write_text(client)
-    rows = json.loads(control("list"))
-    if len(rows) != 2 or not all(r["conflicts"] for r in rows) or (repo / "notes.txt").exists():
-        sys.exit("Demo failed")
-    print("Two separate worktrees changed the same path. Source checkout unchanged.")
-    print(json.dumps(rows, indent=2))
+    item = json.loads(control("start", "--require-check"))
+    key, work = item["id"], Path(item["work"])
+    (work / "total.txt").write_text("105")
+    run("git", "-C", work, "add", "--", "total.txt")
+    run("git", "-C", work, "-c", "user.name=Demo", "-c", "user.email=demo@example.invalid",
+        "commit", "-qm", "test: simulate an incorrect total", "--", "total.txt")
+    test = "from pathlib import Path; raise SystemExit(Path('total.txt').read_text() != '100')"
+    result = subprocess.run([sys.executable, cli, "verify", key, "--", sys.executable, "-c", test],
+                            cwd=repo, env=env, capture_output=True)
+    if result.returncode == 0:
+        sys.exit("Incorrect total passed verification")
+    control("quarantine", key)
+    restored = json.loads(control("recover", key))
+    report = json.loads(control("doctor"))
+    if (not any(e["event"] == "verification_failed" for e in report["recent"])
+            or report["held"] != [key] or (repo / "total.txt").exists()
+            or (Path(restored["work"]) / "total.txt").exists()
+            or (work / "total.txt").read_text() != "105"):
+        sys.exit("Recovery checks failed")
+    print("Check failed as expected. Session held. Clean base restored. Original work preserved.")
     page = Path(control("dashboard"))
     if len(sys.argv) == 2:
         with Path(sys.argv[1]).open("xb") as out:

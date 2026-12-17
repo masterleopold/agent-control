@@ -2,17 +2,19 @@
 
 # Agent Control
 
-**Git worktrees for coding agents**
+**A safety layer for AI agents**
 
-Run Codex and Claude Code in separate Git worktrees. See which sessions touched the same files, reopen interrupted work and create local branches for human review.
+What happens when a coding agent makes a mistake? Agent Control helps you check the change, limit its impact, trace what happened and restart from a known commit.
 
-**Preview · 0.1.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
+The local CLI works with Codex and Claude Code. You can use it with a single agent or several. Git worktrees keep edits separate and a human decides what to merge.
+
+**Preview · 0.2.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
 
 This independent CLI shares a name with [agentcontrol/agent-control](https://github.com/agentcontrol/agent-control). This preview uses the local installer below and has no published package.
 
 ## Try it in a minute
 
-From this directory, run `python3 demo.py`. It creates a temporary repository, changes the same path in two isolated sessions and checks that the source checkout is untouched. Pass a new filename, for example `python3 demo.py preview.html`, to keep a dashboard snapshot. No agent login or model calls are involved.
+From this directory, run `python3 demo.py`. A simulated change produces a total of 105 when the expected result is 100. The demo runs a failing check, quarantines the session and restores the original base in a fresh worktree. It checks that the source checkout and the failed work are both preserved. Pass a new filename, for example `python3 demo.py preview.html`, to keep a dashboard snapshot. No agent login or model calls are involved.
 
 Run `python3 -m unittest discover -s tests -v` for the integration tests. They use local stand-ins for both clients. The test suite has been exercised on macOS with Python 3.13 and 3.15.
 
@@ -32,6 +34,47 @@ Start from a trusted Git repository with at least one commit. The new worktree b
 
 The launcher uses `codex` or `claude` on PATH and the client's existing login. It passes no approval overrides or initial prompt. Client calls may consume your plan or incur costs. Agent Control does not install client software, edit shell startup files, configure hooks or start background services.
 
+## What the controls cover
+
+| Goal | Local controls | Limit |
+| --- | --- | --- |
+| Detect | Git checks, an operator-selected project test, path overlap and hook pairing | A passing test only covers its assertions. Both halves of a hook pair can disappear. |
+| Contain | Detached worktree, per-session quarantine, store-wide pause and optional commit approval | Clients still have the permissions of your account. |
+| Trace | Session transitions, verification outcomes, recovery links, local checksum and seven daily buckets | The same account can rewrite the log and checksum. |
+| Recover | A fresh session at the original base commit while retaining the held worktree | External changes, credentials, uncommitted files and databases are outside Git recovery. |
+
+All checks run on demand. The dashboard is a snapshot. This preview includes no background watchdog, external audit anchor, automatic shell interception or organization-wide approval system.
+
+## Verify before handing off a change
+
+For work that requires a check, add `--require-check` when creating the session. After the client exits, inspect the worktree and commit the intended changes there. Choose a trusted check independently of the agent. For a Python project with a unittest suite, run the following commands, replacing ID and REVIEWED_COMMIT with the actual values.
+
+```sh
+"$AC" start --repo /path/to/project --client codex --require-check --launch
+"$AC" verify ID -- python3 -m unittest discover -s tests
+"$AC" doctor
+"$AC" dashboard
+# Inspect the full diff, test coverage and the commit printed by verify before approval.
+"$AC" finish ID --approve REVIEWED_COMMIT
+```
+
+`verify ID` alone runs Git checks. With a command it runs that program directly in the worktree with a ten-minute timeout. A check can execute repository code. Its exit status, clean Git state and unchanged HEAD determine whether the commit qualifies. A new verification attempt clears the previous result. For a required check, finish needs a passing command and explicit approval of that exact commit. An approval is an operator action, with no separate identity enforcement. Ordinary sessions keep the Git-only finish workflow.
+
+## Respond to a failed check
+
+1. Run `"$AC" quarantine ID` to block new launches, checks, finish and cleanup for that session. Stop any active client yourself. Use `pause` for a wider incident.
+2. Inspect `status ID`, `doctor` and the worktree. Preserve evidence before changing anything. Recovery requires an unpaused store and an idle, held session.
+3. Run `"$AC" recover ID`. A new ID starts at the saved base commit with the same dependencies and check requirement. The original stays held. Only this direct recovery session ignores path overlap with its held parent. Other overlaps still block finish.
+4. Reapply only reviewed changes. Verify the new session and inspect the resulting branch. Use `release ID` only if the original should be usable again.
+
+## Check the audit trail
+
+Run `doctor` for the checksum, recent events, local-day counts for the past seven days, holds and unmatched tool events. The command exits nonzero for audit errors, missing session history, incomplete hook pairs or interrupted work. Pending calls may still be running. Use `doctor --expect-hooks` if hooks are configured. It also flags a store without tool events and launches without any subsequent tool event. A successful report cannot establish complete coverage or assess the quality of the code. Check the dashboard for project check failures and shared paths.
+
+### Upgrading from 0.1
+
+Stop clients and preserve a copy of your state first. A log from 0.1 lacks a checksum. Inspect it and compare with a trusted copy before establishing an initial baseline. With the default state location, use `shasum -a 256 "$HOME/.local/state/agent-control/audit.jsonl"` and supply the reviewed digest to `"$AC" baseline --trust-sha256 DIGEST`. This records trust from that point forward. An existing checksum cannot be replaced this way. For unexpected missing or mismatched files, preserve the directory and investigate before proceeding.
+
 ## Work across sessions
 
 | Command | Effect |
@@ -48,7 +91,7 @@ A dependency orders work. It never imports another branch. Pause leaves running 
 ## Finish safely
 
 1. Review the worktree, run your project's checks, and commit the intended changes there. Inspect **all** new commits for secrets and unrelated files.
-2. Run `"$AC" finish ID`. This requires a clean checkout, an ancestor relationship to the starting commit, a passing `git diff --check`, and no detected dependency or path conflicts. It records the exact tip as `agent-control/ID` if there are new commits. The original checkout stays in place.
+2. Run `"$AC" finish ID` for ordinary sessions or use the verified handoff above. This requires a clean checkout, an ancestor relationship to the starting commit, a passing `git diff --check`, and no detected dependency or path conflicts. It records the exact tip as `agent-control/ID` if there are new commits. The original checkout stays in place.
 3. Review the local branch before merging or publishing it yourself. No automatic test approval, merge or push occurs.
 4. Optional `"$AC" cleanup ID` removes the finished detached worktree using Git's normal safety checks. Local or ignored files and branch changes block cleanup. Finish and cleanup also stop when Git index flags can hide edits, including in sparse checkouts. History and the output branch remain.
 
@@ -64,4 +107,4 @@ Use `python3 install.py update` or `python3 install.py uninstall`. All three ins
 
 ## Project status
 
-This is a standalone preview. The scope is local session coordination and lifecycle auditing. The license text is [Apache-2.0](LICENSE). See [SECURITY.md](SECURITY.md#report-a-vulnerability) to report a vulnerability privately.
+This is a standalone preview. The scope is local verification, containment, auditing and worktree recovery. The license text is [Apache-2.0](LICENSE). See [SECURITY.md](SECURITY.md#report-a-vulnerability) to report a vulnerability privately.

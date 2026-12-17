@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Agent Control standalone CLI
-"""Agent Control · Git worktrees for coding agents."""
+"""Agent Control · A safety layer for AI agents."""
 import argparse
 import contextlib
 import datetime
@@ -19,7 +19,7 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
 CLIENTS = {"codex": "codex", "claude": "claude"}
 PAUSE = ROOT / "paused"
@@ -83,18 +83,120 @@ def load(folder):
     return json.loads((folder / "state.json").read_text())
 
 
+AUDIT = ROOT / "audit.jsonl"
+HEAD = ROOT / "audit.sha256"
+
+
+def read_owned(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        meta = os.fstat(src.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.getuid():
+            raise ValueError("Unsafe audit file")
+        return src.read()
+
+
+def audit_data():
+    raw = read_owned(AUDIT) if os.path.lexists(AUDIT) else b""
+    digest = hashlib.sha256(raw).hexdigest()
+    if os.path.lexists(HEAD):
+        if not raw or read_owned(HEAD) != digest.encode():
+            raise ValueError("Audit checksum mismatch. Preserve the store and investigate.")
+    elif raw:
+        raise ValueError("Missing audit checksum. Preserve the store and inspect legacy data.")
+    elif any(ROOT.glob("????????????/state.json")):
+        raise ValueError("Missing audit history")
+    return raw, digest
+
+
 def log(key, event, **fields):
     record = dict(ts=int(time.time()), session=key, event=event, **fields)
-    with append_file(ROOT / "audit.jsonl") as out:
-        fcntl.flock(out, fcntl.LOCK_EX)
-        out.write(json.dumps(record) + "\n")
-        out.flush()
+    with lock(ROOT / "audit.lock", wait=True):
+        raw, _ = audit_data()
+        line = json.dumps(record) + "\n"
+        with append_file(AUDIT) as out:
+            out.write(line)
+            out.flush()
+            os.fsync(out.fileno())
+        atomic(HEAD, hashlib.sha256(raw + line.encode()).hexdigest())
+
+
+def valid_event(e):
+    return (isinstance(e, dict) and isinstance(e.get("event"), str)
+            and isinstance(e.get("ts"), int) and 0 <= e["ts"] < 32503680000
+            and all(e.get(k) is None or isinstance(e[k], str)
+                    for k in ("call", "target", "session", "tip")))
+
+
+def health(rows, expect_hooks=False):
+    try:
+        with lock(ROOT / "audit.lock", wait=True):
+            raw, digest = audit_data()
+        events = [json.loads(line) for line in raw.splitlines()]
+        if not all(map(valid_event, events)):
+            raise ValueError("Invalid audit records")
+    except (ValueError, OSError):
+        return dict(integrity="unverified", issues=["Audit history unavailable or changed"],
+                    hooks=0, gaps=None, recent=[])
+    pending = {}
+    hooks = gaps = 0
+    observed = set()
+    silent = {}
+    checks = {}
+    recovered = {}
+    today = datetime.date.today()
+    daily = {str(today - datetime.timedelta(days=n)): dict(events=0, hooks=0, failed_checks=0)
+             for n in reversed(range(7))}
+    for e in events:
+        key = e.get("session")
+        observed.add(key)
+        if e["event"] in ("verification_started", "verified", "git_checked", "verification_failed"):
+            checks[key] = e["event"]
+        if e["event"] == "recovered" and e.get("target"):
+            recovered[key] = e["target"]
+        day = daily.get(str(datetime.date.fromtimestamp(e["ts"])))
+        if day:
+            day["events"] += 1
+            day["failed_checks"] += int(e["event"] == "verification_failed")
+        if e["event"] == "running":
+            silent[key] = True
+        if e["event"] not in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
+            continue
+        silent.pop(key, None)
+        if day:
+            day["hooks"] += 1
+        hooks += 1
+        pair = key, e.get("call")
+        if not pair[1]:
+            gaps += 1
+        elif e["event"] == "PreToolUse":
+            pending[pair] = pending.get(pair, 0) + 1
+        elif pending.get(pair):
+            pending[pair] -= 1
+        else:
+            gaps += 1
+    gaps += sum(pending.values())
+    issues = []
+    if expect_hooks:
+        if not hooks:
+            issues.append("No hook events observed")
+        for key in silent:
+            issues.append(f"No hooks since last launch: {key}")
+    if gaps:
+        issues.append(f"Unpaired hook events: {gaps}")
+    for row in rows:
+        if row["id"] not in observed:
+            issues.append("Missing session history: " + row["id"])
+        if row["phase"] in ("inspect", "interrupted", "setup_failed"):
+            issues.append(row["phase"] + ": " + row["id"])
+    return dict(integrity="matched" if events else "empty", sha256=digest,
+                issues=issues, hooks=hooks, gaps=gaps, daily=daily, checks=checks, recovered=recovered,
+                recent=events[-6:][::-1])
 
 
 def save(folder, state, **changes):
     state.update(changes, updated=time.time_ns())
     atomic(folder / "state.json", json.dumps(state))
-    log(folder.name, state["phase"], client=state["client"])
+    log(folder.name, state["phase"], client=state["client"], tip=state.get("tip", ""))
 
 
 def sessions():
@@ -105,19 +207,20 @@ def sessions():
     return sorted(result, key=lambda row: row[1]["updated"], reverse=True)
 
 
-def create(repo, client, after):
+def create(repo, client, after, commit=None, require_check=False, recovery_of=None):
     active()
     base = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
     if ROOT.is_relative_to(base) or base.is_relative_to(ROOT):
         raise ValueError("Keep the state directory outside the managed repository")
     for key in after:
         job(key)
-    commit = oid(base)
+    commit = commit or oid(base)
     common = git(base, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
     folder = ROOT / secrets.token_hex(6)
+    log(folder.name, "start_requested", base=commit)
     folder.mkdir(mode=0o700)
     state = dict(repo=str(base), common=os.fsdecode(common), base=commit, client=client,
-                 after=sorted(set(after)), phase="creating")
+                 after=sorted(set(after)), recovery_of=recovery_of, require_check=require_check, phase="creating")
     save(folder, state)
     try:
         git(base, "worktree", "add", "--detach", str(folder / "work"), commit)
@@ -158,6 +261,8 @@ def inspect(folder, state):
         for peer, info in sessions():
             if info["phase"] in ("setup_failed", "creating") and not (peer / "work").exists():
                 continue
+            if peer.name == state.get("recovery_of") and os.path.lexists(peer / "hold"):
+                continue
             if peer != folder and info["common"] == state["common"] and info["phase"] != "finished":
                 others.append((peer.name, tree(peer, info), info["base"]))
         for key, repo, base in others:
@@ -182,6 +287,14 @@ def summary(folder, state):
             row.update(inspect(folder, state))
         except (ValueError, OSError, subprocess.SubprocessError):
             row["phase"] = "inspect"
+    row["held"] = os.path.lexists(folder / "hold")
+    row["require_check"] = state.get("require_check", False)
+    if row["require_check"] and row["phase"] != "finished":
+        row["checked"] = False
+        try:
+            row["checked"] = read_owned(folder / "verified").decode() == oid(tree(folder, state))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     return row
 
 
@@ -199,6 +312,9 @@ def run(folder, client):
             raise ValueError("Waiting for dependencies")
         with lock(ROOT / "registry.lock", wait=True):
             active()
+            available(folder)
+            with lock(ROOT / "audit.lock", wait=True):
+                audit_data()
             save(folder, state, phase="running", client=client)
         code = 130
         try:
@@ -223,21 +339,109 @@ def matches_ref(work, ref, tip):
     return f"{ref} {tip} ".encode() in rows.splitlines()
 
 
-def finish(folder):
+def available(folder):
+    if os.path.lexists(folder / "hold"):
+        raise ValueError("Quarantined. Inspect before release.")
+
+
+def change_hold(folder, action):
+    with lock(ROOT / "registry.lock", wait=True):
+        marker = folder / "hold"
+        if action == "quarantine":
+            atomic(marker, "held")
+            log(folder.name, action)
+        else:
+            active()
+            if not os.path.lexists(marker):
+                raise ValueError("Session is not quarantined")
+            log(folder.name, "release_requested")
+            marker.unlink()
+            log(folder.name, action)
+
+
+def recover(folder):
+    with lock(folder / "lock"), lock(ROOT / "registry.lock", wait=True):
+        state = load(folder)
+        if not os.path.lexists(folder / "hold"):
+            raise ValueError("Quarantine the session first")
+        repo = Path(state["repo"])
+        base = state["base"]
+        if not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", base):
+            raise ValueError("Invalid base")
+        if os.fsdecode(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()) != state["common"]:
+            raise ValueError("Repository changed")
+        restored = create(repo, state["client"], state["after"], base, state.get("require_check", False), folder.name)
+        log(folder.name, "recovered", target=restored.name)
+        print(json.dumps(dict(id=restored.name, work=str(restored / "work"), base=base)))
+
+
+def checked_tip(work, state):
+    check_index(work)
+    tip = oid(work)
+    if git(work, "status", "--porcelain", "--ignore-submodules=none", "-uall"):
+        raise ValueError("Commit or resolve pending changes in the worktree first")
+    git(work, "merge-base", "--is-ancestor", state["base"], tip)
+    git(work, "diff", "--check", state["base"], tip, "--")
+    return tip
+
+
+def verify(folder, command):
+    with lock(folder / "lock") as lease:
+        state = load(folder)
+        if state["phase"] == "finished":
+            raise ValueError("Already finished")
+        work = tree(folder, state)
+        with lock(ROOT / "registry.lock", wait=True):
+            active()
+            available(folder)
+            if any(load(job(k))["phase"] != "finished" for k in state["after"]):
+                raise ValueError("Waiting for dependencies")
+            log(folder.name, "verification_started")
+            (folder / "verified").unlink(missing_ok=True)
+        try:
+            tip = checked_tip(work, state)
+            if command:
+                env = clean_env()
+                env["PWD"] = str(work)
+                subprocess.run(command, cwd=work, env=env, check=True, timeout=600,
+                               pass_fds=(lease.fileno(),))
+                if checked_tip(work, state) != tip:
+                    raise ValueError("Commit changed during verification")
+            with lock(ROOT / "registry.lock", wait=True):
+                active()
+                available(folder)
+                log(folder.name, "verified" if command else "git_checked", tip=tip)
+                if command:
+                    atomic(folder / "verified", tip)
+        except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+            log(folder.name, "verification_failed")
+            raise
+        print(tip)
+
+
+def finish(folder, approval):
     with lock(folder / "lock"), lock(ROOT / "registry.lock", wait=True):
         state = load(folder)
         if state["phase"] == "finished":
             raise ValueError("Already finished")
         work = tree(folder, state)
-        check_index(work)
-        tip = oid(work)
+        available(folder)
+        with lock(ROOT / "audit.lock", wait=True):
+            audit_data()
         report = inspect(folder, state)
         if report["waiting"] or report["conflicts"]:
             raise ValueError(json.dumps(report))
-        if git(work, "status", "--porcelain", "--ignore-submodules=none", "-uall"):
-            raise ValueError("Commit or resolve pending changes in the worktree first")
-        git(work, "merge-base", "--is-ancestor", state["base"], tip)
-        git(work, "diff", "--check", state["base"], tip, "--")
+        tip = checked_tip(work, state)
+        if state.get("require_check"):
+            if not (folder / "verified").exists() or read_owned(folder / "verified") != tip.encode():
+                raise ValueError("Run verify with a project check for this commit")
+            if approval != tip:
+                raise ValueError("Review the verified commit and pass --approve with its full ID")
+        if approval is not None:
+            if approval != tip:
+                raise ValueError("Approval does not match HEAD")
+            active()
+            log(folder.name, "approved", tip=tip)
         active()
         branch = None
         if oid(work) != tip or git(work, "status", "--porcelain", "--ignore-submodules=none", "-uall"):
@@ -267,6 +471,8 @@ def cleanup(folder):
         if state["branch"] and not matches_ref(work, "refs/heads/" + state["branch"], state["tip"]):
             raise ValueError("Output branch changed")
         active()
+        available(folder)
+        log(folder.name, "cleanup_requested")
         git(state["repo"], "worktree", "remove", str(work))
         log(folder.name, "cleaned")
 
@@ -290,13 +496,23 @@ def hook():
 
 
 def dashboard(rows):
-    counts = {"Sessions":len(rows), "Running":sum(r["phase"] == "running" for r in rows),
-              "Conflicts":sum(bool(r.get("conflicts")) for r in rows),
-              "Finished":sum(r["phase"] == "finished" for r in rows)}
+    report = health(rows)
+    held = [r for r in rows if r.get("held")]
+    findings = list(report["issues"])
+    for row in rows:
+        if row.get("conflicts"):
+            findings.append(row["id"] + " · Shared paths with " + ", ".join(row["conflicts"]))
+        if report.get("checks", {}).get(row["id"]) == "verification_failed":
+            findings.append(row["id"] + " · Last verification failed")
+        elif row.get("require_check") and row.get("checked") is False:
+            findings.append(row["id"] + " · Project check required")
+    counts = {"Findings": len(findings), "Quarantined": len(held),
+              "Hook events": report["hooks"] if report["gaps"] is not None else "—",
+              "Sessions": len(rows)}
     page = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<title>Agent Control · Sessions</title><style>
+<title>Agent Control · Safety overview</title><style>
 *{box-sizing:border-box}
 body{margin:0;color:#171717;background:white;font:450 14px/20px "TT Norms Pro",system-ui,sans-serif}
 main{max-width:1040px;margin:auto;padding:24px 5vw}
@@ -315,7 +531,7 @@ section{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:
 section div,.sessions{border:1px solid #0000001c;border-radius:12px;box-shadow:0 1px 2px #0a0d120d}
 section div{padding:12px 16px;color:#505050;font-weight:500}
 strong{display:block;font-size:30px;line-height:38px;color:#171717;font-variant-numeric:tabular-nums;margin-top:4px}
-section div:first-child strong{color:#5605fe}
+section div:last-child strong{color:#5605fe}
 .attention strong{color:#b54708}
 .sessions{overflow:hidden}
 .columns{background:#fafafa;font-size:13px;font-weight:500;color:#505050;padding:10px 20px}
@@ -327,6 +543,13 @@ em{padding:2px 9px;border-radius:16px;color:#505050;background:#f5f5f5;border:1p
 .warn{color:#b54708;background:#fffaeb;border-color:#fef0c7}
 p{margin:4px 0 0;color:#505050}
 code{font:13px ui-monospace,monospace}
+h2{font-size:18px;line-height:24px;margin:20px 0 10px}
+.line{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 16px;overflow-wrap:anywhere}
+.line+.line{border-top:1px solid #00000012}
+.line span{color:#505050}
+.line :is(code,em){flex-shrink:0}
+.notice{padding:10px 14px;border-radius:8px;background:#fffaeb;color:#914100;overflow-wrap:anywhere}
+.notice+.notice{margin-top:6px}
 footer{margin-top:20px;color:#737373;font-size:13px}
 @media(max-width:540px){
 section{grid-template-columns:repeat(2,1fr)}
@@ -335,14 +558,56 @@ article,.columns{padding-inline:12px}
 }
 </style></head><body><main><header><div class="brand"><svg aria-hidden="true" width="1000" height="1000" viewBox="0 0 1000 1000" fill="none" xmlns="http://www.w3.org/2000/svg">
 <path d="M500 1.50744e-05C776.142 2.66277e-05 1000 223.858 1000 500C1000 776.142 776.142 1000 500 1000C499.919 1000 499.837 1000 499.756 1000V1.50744e-05C499.837 -1.88448e-05 499.919 1.5078e-05 500 1.50744e-05ZM433.075 995.544C398.446 990.911 364.925 982.75 332.916 971.405V28.595C364.925 17.2497 398.446 9.08859 433.075 4.45558V995.544ZM266.235 942.108C230.03 922.925 196.471 899.415 166.229 872.284V127.716C196.471 100.585 230.03 77.0749 266.235 57.8919V942.108ZM99.5483 799.438C37.0373 715.97 4.90903e-06 612.305 0 500C-4.90907e-06 387.694 37.0366 284.03 99.5483 200.562V799.438Z" fill="#0c0c0c"/>
-</svg><div><b>Agent Control</b><span>Git worktrees for coding agents</span></div></div>"""
-    paused = PAUSE.exists()
-    page += '<small class="paused">Local paused</small>' if paused else '<small>Local active</small>'
-    page += "</header><h1>Work sessions</h1><section>"
+</svg><div><b>Agent Control</b><span>A safety layer for AI agents</span></div></div>"""
+    paused = os.path.lexists(PAUSE)
+    if paused:
+        page += '<small class="paused">Paused</small>'
+    elif report["integrity"] == "unverified":
+        page += '<small class="paused">Check audit log</small>'
+    else:
+        page += '<small>Local controls on</small>'
+    page += "</header><h1>Safety overview</h1><section>"
     for label, n in counts.items():
-        tone = "attention" if label == "Conflicts" and n else ""
+        tone = "attention" if label in ("Findings", "Quarantined") and n else ""
         page += f'<div class="{tone}">{label}<strong>{n}</strong></div>'
-    page += '</section><div class="sessions"><header class="columns"><span>Repository</span><span>Status</span></header>'
+    page += "</section><h2>System health</h2><div class='sessions'>"
+    integrity = report["integrity"]
+    tone = {"matched": "finished", "unverified": "warn"}.get(integrity, "")
+    page += f'<div class="line">Audit checksum<em class="{tone}">{integrity.capitalize()}</em></div>'
+    gaps = report["gaps"]
+    status = ("Unknown" if gaps is None else f"{gaps} unmatched" if gaps else
+              "Paired" if report["hooks"] else "No observations")
+    tone = "warn" if gaps else ""
+    page += f'<div class="line">Hook events<em class="{tone}">{status}</em></div></div>'
+    page += "<h2>Detections</h2>"
+    for finding in findings:
+        page += f'<div class="notice">{html.escape(finding)}</div>'
+    if not findings:
+        page += "<p>No findings in this snapshot.</p>"
+    page += "<h2>Controls &amp; recovery</h2>"
+    if paused:
+        page += "<p>New launches and outputs paused. Running processes may continue.</p>"
+    if not held:
+        page += "<p>No sessions on hold. Use <code>quarantine ID</code> to block handoff.</p>"
+    for row in held:
+        key = html.escape(row["id"])
+        target = report.get("recovered", {}).get(row["id"])
+        if target:
+            page += f'<p>Held <code>{key}</code> · Restored base in <code>{html.escape(target)}</code></p>'
+        else:
+            page += f'<p>Held · <code>{key}</code> · Rebuild from base with <code>recover {key}</code></p>'
+    page += '<h2>Audit activity</h2><div class="sessions">'
+    for event in report["recent"]:
+        stamp = time.strftime("%b %d %H:%M", time.localtime(event["ts"]))
+        label = html.escape(event["event"].replace("_", " ").capitalize())
+        key = html.escape(event.get("session") or "global")
+        target = event.get("target") or (event.get("tip") or "")[:12]
+        if target:
+            key += " → " + html.escape(target)
+        page += f'<div class="line"><span>{stamp}</span>{label}<code>{key}</code></div>'
+    if not report["recent"]:
+        page += '<div class="line">No verified history to display.</div>'
+    page += '</div><h2>Work sessions</h2><div class="sessions"><header class="columns"><span>Repository</span><span>Status</span></header>'
     for row in rows:
         warning = row.get("conflicts") or row.get("waiting") or row["phase"] in ("interrupted", "inspect")
         cls = "warn" if warning else ""
@@ -358,6 +623,8 @@ article,.columns{padding-inline:12px}
         unit = "file" if row.get("changed") == 1 else "files"
         change = f' · {int(row["changed"])} changed {unit}' if "changed" in row else ""
         page += f'<p>{client} · <code>{row["id"]}</code>{change}</p>'
+        if row.get("held"):
+            page += '<p class="notice">Quarantined</p>'
         for field in ("conflicts", "waiting", "branch"):
             if row.get(field):
                 value = row[field] if field == "branch" else ", ".join(row[field])
@@ -378,11 +645,20 @@ def main():
     start.add_argument("--repo", type=Path, default=Path.cwd())
     start.add_argument("--client", choices=CLIENTS, default="codex")
     start.add_argument("--after", action="append", default=[], metavar="ID")
+    start.add_argument("--require-check", action="store_true")
+    check = sub.add_parser("verify", help="Check Git state and optionally execute a trusted test command")
+    check.add_argument("id")
+    check.add_argument("command", nargs=argparse.REMAINDER)
+    sub.add_parser("baseline").add_argument("--trust-sha256", required=True)
     start.add_argument("--launch", action="store_true")
     resume = sub.add_parser("resume", help="Open an existing worktree with either client")
     resume.add_argument("id")
     resume.add_argument("--client", choices=CLIENTS)
-    for action in ("finish", "cleanup", "status"):
+    output = sub.add_parser("finish")
+    output.add_argument("id")
+    output.add_argument("--approve", metavar="COMMIT")
+    sub.add_parser("doctor").add_argument("--expect-hooks", action="store_true")
+    for action in ("cleanup", "status", "quarantine", "release", "recover"):
         sub.add_parser(action).add_argument("id")
     for action in ("list", "suggest", "dashboard", "pause", "unpause", "hook"):
         sub.add_parser(action)
@@ -393,14 +669,33 @@ def main():
     action = args.action
     if action == "start":
         with lock(ROOT / "registry.lock", wait=True):
-            folder = create(args.repo, args.client, args.after)
+            folder = create(args.repo, args.client, args.after, require_check=args.require_check)
         print(json.dumps(dict(id=folder.name, work=str(folder / "work"))), flush=True)
         if args.launch:
             return run(folder, args.client)
+    elif action == "baseline":
+        with lock(ROOT / "audit.lock", wait=True):
+            if os.path.lexists(HEAD):
+                raise ValueError("Existing checksum cannot be replaced")
+            raw = read_owned(AUDIT)
+            if not raw or not raw.endswith(b"\n") or hashlib.sha256(raw).hexdigest() != args.trust_sha256:
+                raise ValueError("Check the legacy log and digest")
+            for line in raw.splitlines():
+                item = json.loads(line)
+                if not valid_event(item):
+                    raise ValueError("Invalid legacy event")
+            atomic(HEAD, args.trust_sha256)
+        log(None, "legacy_baseline")
+    elif action == "verify":
+        verify(job(args.id), args.command)
+    elif action in ("quarantine", "release"):
+        change_hold(job(args.id), action)
+    elif action == "recover":
+        recover(job(args.id))
     elif action == "resume":
         return run(job(args.id), args.client)
     elif action == "finish":
-        finish(job(args.id))
+        finish(job(args.id), args.approve)
     elif action == "cleanup":
         cleanup(job(args.id))
     elif action == "status":
@@ -413,14 +708,21 @@ def main():
             if action == "pause":
                 atomic(PAUSE, "paused")
             else:
+                log(None, "unpause_requested")
                 PAUSE.unlink(missing_ok=True)
             log(None, action)
     else:
         rows = [summary(folder, state) for folder, state in sessions()]
+        if action == "doctor":
+            report = health(rows, args.expect_hooks)
+            report["held"] = [r["id"] for r in rows if r["held"]]
+            report["paused"] = os.path.lexists(PAUSE)
+            print(json.dumps(report, indent=2))
+            return int(bool(report["issues"]))
         if action == "dashboard":
             dashboard(rows)
         elif action == "suggest":
-            candidates = [r for r in rows if r["phase"] in ("ready", "interrupted")
+            candidates = [r for r in rows if not r["held"] and r["phase"] in ("ready", "interrupted")
                           and not r.get("waiting") and not r.get("conflicts")]
             print(json.dumps(max(candidates, default=None, key=lambda r:
                                  (bool(r["changed"]), r["phase"] == "interrupted", r["updated"]))))

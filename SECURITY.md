@@ -6,6 +6,14 @@ Locks coordinate cooperating processes. They cannot prevent external Git operati
 
 The state directory contains absolute paths, repository metadata, worktrees, event timestamps and session IDs. Audit records are editable by the same account. HTML snapshots can reveal repository names and activity. Keep them private. Logs are retained until you remove them. Stop all clients and check for registered worktrees before moving state.
 
+## Limits of local controls
+
+A client running as you can change state, refs, hooks, tests and approval records or bypass the CLI. A project command runs with your permissions. Review it and its dependencies first. Use a separate account or a sandbox when isolation is required.
+
+Quarantine and pause affect future cooperating operations. Neither kills processes or reverses changes already applied. A recovery worktree shares the original repository. Review the base and Git configuration before running code there.
+
+The local SHA-256 file detects a mismatch between two files. A crash between writes can cause a mismatch. Anyone able to edit both files can replace both. Preserve the entire store and compare it with a trusted external copy. Avoid resetting a checksum to clear an alert. A missing hook, an unmatched call and a failed project check each require investigation. The check command and its output are not retained in the audit log.
+
 ## Report a vulnerability
 
 [Report a vulnerability privately on GitHub](https://github.com/masterleopold/agent-control/security/advisories/new). Please keep security reports out of public issues and pull requests.

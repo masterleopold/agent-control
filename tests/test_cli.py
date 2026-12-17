@@ -120,6 +120,118 @@ class Sessions(unittest.TestCase):
         self.assertNotIn(str(self.base), page)
         self.assertNotIn("<script", page)
 
+    def test_check_retains_lock_after_parent_exit(self):
+        key, work = self.start()
+        check = """import time
+from pathlib import Path
+Path('started').touch()
+for _ in range(300):
+    if Path('stop').exists():
+        break
+    time.sleep(0.05)
+Path('done').touch()
+"""
+        with subprocess.Popen([sys.executable, CLI, "verify", key, "--", sys.executable, "-c", check],
+                              cwd=self.repo, env=self.env) as parent:
+            try:
+                for _ in range(200):
+                    if (work / "started").exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue((work / "started").exists())
+                parent.kill()
+                parent.wait(timeout=5)
+                self.cli("resume", key, fail=True)
+                self.assertFalse((work / "client").exists())
+            finally:
+                (work / "stop").touch()
+                for _ in range(100):
+                    if (work / "done").exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue((work / "done").exists())
+
+    def test_commit_bound_verification(self):
+        key, work = self.start("--require-check")
+        self.cli("verify", key)
+        self.cli("finish", key, fail=True)
+        self.cli("verify", key, "--", sys.executable, "-c", "pass")
+        (work / "a").write_text("new")
+        self.commit(work, "a")
+        self.cli("finish", key, fail=True)
+        self.cli("verify", key, sys.executable, "-c", "pass")
+        self.cli("verify", key, sys.executable, "-c", "exit(1)", fail=True)
+        self.cli("finish", key, fail=True)
+        self.cli("verify", key, sys.executable, "-c", "pass")
+        self.cli("finish", key, fail=True)
+        self.cli("finish", key, "--approve", "deadbeef", fail=True)
+        self.cli("finish", key, "--approve", self.git(work, "rev-parse", "HEAD").decode().strip())
+
+    def test_recovery_preserves_work_and_policy(self):
+        key, work = self.start("--require-check")
+        (work / "notes").write_text("unfinished")
+        (self.repo / "later").write_text("later")
+        self.commit(self.repo, "later")
+        self.cli("recover", key, fail=True)
+        self.cli("quarantine", key)
+        self.cli("resume", key, fail=True)
+        self.cli("finish", key, fail=True)
+        self.assertIsNone(json.loads(self.cli("suggest")))
+        item = json.loads(self.cli("recover", key))
+        self.assertFalse((Path(item["work"]) / "later").exists())
+        self.assertEqual((work / "notes").read_text(), "unfinished")
+        self.cli("finish", item["id"], fail=True)
+        new = Path(item["work"])
+        (new / "notes").write_text("recovered")
+        self.commit(new, "notes")
+        self.cli("verify", item["id"], sys.executable, "-c", "pass")
+        self.cli("finish", item["id"], "--approve", self.git(new, "rev-parse", "HEAD").decode().strip())
+        self.cli("release", key)
+        self.assertFalse(json.loads(self.cli("status", key))["held"])
+
+    def test_audit_integrity_and_legacy(self):
+        import hashlib
+        key, _ = self.start()
+        path = self.state / "audit.jsonl"
+        head = self.state / "audit.sha256"
+        original = path.read_bytes()
+        head.unlink()
+        self.cli("doctor", fail=True)
+        self.cli("baseline", "--trust-sha256", "wrong", fail=True)
+        self.cli("baseline", "--trust-sha256", hashlib.sha256(original).hexdigest())
+        self.cli("doctor")
+        path.write_bytes(original)
+        self.cli("resume", key, fail=True)
+        self.assertEqual(json.loads(self.cli("status", key))["phase"], "ready")
+        self.cli("finish", key, fail=True)
+        self.cli("doctor", fail=True)
+        self.assertIn("unverified", Path(self.cli("dashboard").strip()).read_text().lower())
+        self.cli("baseline", "--trust-sha256", hashlib.sha256(original).hexdigest(), fail=True)
+
+    def test_verification_waits_for_dependencies(self):
+        first, _ = self.start()
+        second, work = self.start("--after", first)
+        self.cli("verify", second, sys.executable, "-c", "open('ran', 'w')", fail=True)
+        self.assertFalse((work / "ran").exists())
+        self.cli("finish", first)
+        self.cli("verify", second, sys.executable, "-c", "pass")
+
+    def test_hook_reconciliation(self):
+        key, _ = self.start()
+        self.env["AGENT_CONTROL_SESSION"] = key
+        self.cli("doctor", "--expect-hooks", fail=True)
+        for event in ("PreToolUse", "PostToolUse"):
+            self.cli("hook", data=json.dumps(dict(hook_event_name=event, tool_use_id="case")))
+            if event == "PreToolUse":
+                self.cli("doctor", fail=True)
+        report = json.loads(self.cli("doctor"))
+        self.assertEqual((report["hooks"], report["gaps"]), (2, 0))
+        self.assertNotIn("case", str(report))
+        self.assertEqual(len(report["daily"]), 7)
+        self.cli("doctor", "--expect-hooks")
+        self.cli("resume", key)
+        self.cli("doctor", "--expect-hooks", fail=True)
+
     def test_path_validation(self):
         self.cli("status", "../outside", fail=True)
         self.env["AGENT_CONTROL_HOME"] = str(self.repo / "nested")
