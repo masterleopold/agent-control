@@ -19,7 +19,7 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 ROOT = Path(os.environ.get("AGENT_CONTROL_HOME") or Path.home() / ".local/state/agent-control").expanduser().resolve()
 CLIENTS = {"codex": "codex", "claude": "claude"}
 PAUSE = ROOT / "paused"
@@ -138,9 +138,113 @@ def check_anchor(raw, anchor):
         raise ValueError("Audit history differs from the saved anchor")
 
 
+POLICY = ROOT / "policy.json"
+PULSE = ROOT / "watch.json"
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def policy():
+    if not os.path.lexists(POLICY):
+        return {}
+    cfg = json.loads(read_owned(POLICY), object_pairs_hook=unique_object)
+    if not isinstance(cfg, dict) or set(cfg) - {"deny_tools", "protected_dirs", "anchor_file", "require_check"}:
+        raise ValueError("Invalid policy or unknown key")
+    if not isinstance(cfg.get("require_check", False), bool):
+        raise ValueError("Expected a boolean require_check")
+    for key in ("deny_tools", "protected_dirs"):
+        values = cfg.get(key, [])
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in values):
+            raise ValueError("Invalid list in policy")
+    for name in cfg.get("protected_dirs", []):
+        if set(name.split("/")) & {"", ".", ".."} or "\\" in name or "\0" in name:
+            raise ValueError("Expected repository-relative directory names")
+    if "anchor_file" in cfg:
+        name = cfg["anchor_file"]
+        if not isinstance(name, str) or not Path(name).is_absolute() or Path(name).resolve().is_relative_to(ROOT):
+            raise ValueError("Expected an absolute anchor_file outside the store")
+    return cfg
+
+
+def check_external(raw):
+    path = policy().get("anchor_file")
+    if path:
+        check_anchor(raw, read_owned(Path(path)).decode("ascii").strip())
+    return bool(path)
+
+
+def heartbeat(max_age):
+    if max_age < 1:
+        raise ValueError("Expected a positive maximum age")
+    try:
+        with lock(ROOT / "watch.lock"):
+            return {"status": "stopped"}
+    except BlockingIOError:
+        pass
+    try:
+        sample = json.loads(read_owned(PULSE))
+        if type(sample["ts"]) is not int:
+            return {"status": "unknown"}
+        age = int(time.time()) - sample["ts"]
+        if age < 0 or age > max_age:
+            return dict(status="stale", age=age)
+        status = "healthy" if sample["integrity"] == "matched" and sample["issues"] == [] else "alert"
+        return dict(status=status, age=age)
+    except (KeyError, TypeError, OSError, ValueError):
+        return {"status": "unknown"}
+
+
+def measure(args):
+    with lock(ROOT / "audit.lock", wait=True):
+        raw, digest = audit_data()
+    check_external(raw)
+    check_anchor(raw, args.anchor)
+    expected = set()
+    if args.expected:
+        values = json.loads(read_owned(args.expected))
+        if not isinstance(values, list):
+            raise ValueError("Expected a list of session and call digests")
+        for value in values:
+            if not isinstance(value, str) or not re.fullmatch("[a-f0-9]{12}:[a-f0-9]{24}", value) or value in expected:
+                raise ValueError("Invalid or duplicate expected call")
+            expected.add(value)
+    labels = json.loads(read_owned(args.reviews), object_pairs_hook=unique_object) if args.reviews else {}
+    if not isinstance(labels, dict) or any(v not in ("confirmed", "false_positive") for v in labels.values()):
+        raise ValueError("Invalid review labels")
+    flags = {}
+    seen = set()
+    for n, line in enumerate(raw.splitlines(), 1):
+        event = json.loads(line)
+        if not valid_event(event):
+            raise ValueError("Invalid audit history")
+        kind = event["event"]
+        if kind in ("PreToolUse", "tool_denied") and event.get("call"):
+            seen.add(f'{event["session"]}:{event["call"]}')
+        if kind in ("tool_denied", "protected_path_blocked"):
+            key = f"{n}:" + hashlib.sha256(line).hexdigest()
+            flags[key] = dict(event=kind, session=event.get("session"), ts=event["ts"], label=labels.get(key))
+    if labels.keys() - flags.keys():
+        raise ValueError("Review does not match current audit history")
+    missing = len(expected - seen)
+    false = sum(v == "false_positive" for v in labels.values())
+    print(json.dumps(dict(sha256=digest, expected=len(expected), missing=missing,
+                          missing_fraction=missing / len(expected) if expected else None,
+                          reviewed=len(labels), false_positives=false, pending=len(flags)-len(labels),
+                          false_fraction_of_reviewed=false / len(labels) if labels else None,
+                          flags=flags), indent=2))
+
+
 def watch(args):
     if args.interval < 1 or args.timeout < 1 or args.count < 0:
         raise ValueError("Use positive intervals and timeouts and a nonnegative count")
+    atomic(PULSE, "{}")
     anchor = args.anchor
     failed = False
     iteration = 0
@@ -165,25 +269,27 @@ def watch(args):
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             report = dict(issues=["Audit probe failed or timed out"], integrity="unknown")
         failed |= bool(report["issues"])
-        print(json.dumps(dict(ts=int(time.time()), sample=iteration, integrity=report["integrity"],
-                              anchor=anchor, issues=report["issues"])), flush=True)
+        sample = json.dumps(dict(ts=int(time.time()), sample=iteration, integrity=report["integrity"],
+                                 anchor=anchor, issues=report["issues"]))
+        atomic(PULSE, sample)
+        print(sample, flush=True)
         if args.count and iteration >= args.count:
             return int(failed)
         time.sleep(args.interval)
 
 
-def review_paths(work, base, tip):
+def review_paths(work, base, tip, dirs):
     # The output branch exposes intermediate commits, including merged sides.
     paths = git(work, "--no-replace-objects", "log", "--format=", "--name-only", "-z",
                 "--no-renames", "--root", "-m", base + ".." + tip, "--")
     protected = False
     for raw in paths.split(b"\0"):
-        path = os.fsdecode(raw).casefold()
+        path = unicodedata.normalize("NFC", os.fsdecode(raw)).casefold()
         name = path.rsplit("/", 1)[-1]
         if (name.endswith((".pem", ".key")) or name == ".env"
                 or (name.startswith(".env.") and name not in (".env.example", ".env.sample", ".env.template"))):
             raise ValueError("Potential secret path in commit history. Review before creating a branch.")
-        if path.startswith((".github/workflows/", "migrations/", "src/auth/", "src/billing/")):
+        if path.startswith((".github/workflows/", "migrations/", "src/auth/", "src/billing/") + dirs):
             protected = True
     return protected
 
@@ -193,6 +299,7 @@ def health(rows, expect_hooks=False, anchor=None):
         with lock(ROOT / "audit.lock", wait=True):
             raw, digest = audit_data()
         check_anchor(raw, anchor)
+        external = check_external(raw)
         events = [json.loads(line) for line in raw.splitlines()]
         if not all(map(valid_event, events)):
             raise ValueError("Invalid audit records")
@@ -252,7 +359,7 @@ def health(rows, expect_hooks=False, anchor=None):
             issues.append("Missing session history: " + row["id"])
         if row["phase"] in ("inspect", "interrupted", "setup_failed"):
             issues.append(row["phase"] + ": " + row["id"])
-    return dict(integrity="matched" if events else "empty", sha256=digest,
+    return dict(integrity="matched" if events else "empty", sha256=digest, external_anchor=external,
                 anchor=f"{len(raw)}:{digest}" if events else None,
                 issues=issues, hooks=hooks, gaps=gaps, daily=daily, checks=checks, recovered=recovered,
                 recent=events[-6:][::-1])
@@ -274,6 +381,7 @@ def sessions():
 
 def create(repo, client, after, commit=None, require_check=False, recovery_of=None):
     active()
+    require_check = policy().get("require_check", False) or require_check
     base = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
     if ROOT.is_relative_to(base) or base.is_relative_to(ROOT):
         raise ValueError("Keep the state directory outside the managed repository")
@@ -353,7 +461,7 @@ def summary(folder, state):
         except (ValueError, OSError, subprocess.SubprocessError):
             row["phase"] = "inspect"
     row["held"] = os.path.lexists(folder / "hold")
-    row["require_check"] = state.get("require_check", False)
+    row["require_check"] = state.get("require_check", False) or policy().get("require_check", False)
     if row["require_check"] and row["phase"] != "finished":
         row["checked"] = False
         try:
@@ -377,6 +485,7 @@ def run(folder, client):
             raise ValueError("Waiting for dependencies")
         with lock(ROOT / "registry.lock", wait=True):
             active()
+            policy()
             available(folder)
             with lock(ROOT / "audit.lock", wait=True):
                 audit_data()
@@ -458,6 +567,7 @@ def verify(folder, command):
         work = tree(folder, state)
         with lock(ROOT / "registry.lock", wait=True):
             active()
+            policy()
             available(folder)
             if any(load(job(k))["phase"] != "finished" for k in state["after"]):
                 raise ValueError("Waiting for dependencies")
@@ -492,15 +602,19 @@ def finish(folder, approval, anchor):
         work = tree(folder, state)
         available(folder)
         with lock(ROOT / "audit.lock", wait=True):
-            check_anchor(audit_data()[0], anchor)
+            raw, _ = audit_data()
+            check_anchor(raw, anchor)
+            check_external(raw)
         report = inspect(folder, state)
         if report["waiting"] or report["conflicts"]:
             raise ValueError(json.dumps(report))
         tip = checked_tip(work, state)
-        if review_paths(work, state["base"], tip) and approval != tip:
+        cfg = policy()
+        dirs = tuple(unicodedata.normalize("NFC", name).casefold() + "/" for name in cfg.get("protected_dirs", []))
+        if review_paths(work, state["base"], tip, dirs) and approval != tip:
             log(folder.name, "protected_path_blocked", tip=tip)
             raise ValueError("Protected path in history. Review the commit and pass --approve with its full ID")
-        if state.get("require_check"):
+        if state.get("require_check") or cfg.get("require_check"):
             if not (folder / "verified").exists() or read_owned(folder / "verified") != tip.encode():
                 raise ValueError("Run verify with a project check for this commit")
             if approval != tip:
@@ -661,9 +775,13 @@ article,.columns{padding-inline:12px}
     integrity = report["integrity"]
     tone = {"matched": "finished", "unverified": "warn"}.get(integrity, "")
     page += f'<div class="line">Audit checksum<em class="{tone}">{integrity.capitalize()}</em></div>'
-    if anchor is not None:
+    if anchor is not None or report.get("external_anchor"):
         label = "Matched" if integrity == "matched" else "Unverified"
         page += f'<div class="line">Saved audit anchor<em class="{tone}">{label}</em></div>'
+    if os.path.lexists(PULSE):
+        status = heartbeat(180)["status"]
+        tone = "finished" if status == "healthy" else "warn"
+        page += f'<div class="line">Watch process<em class="{tone}">{status.capitalize()}</em></div>'
     gaps = report["gaps"]
     status = ("Unknown" if gaps is None else f"{gaps} unmatched" if gaps else
               "Paired" if report["hooks"] else "No observations")
@@ -744,6 +862,11 @@ def main():
     resume = sub.add_parser("resume", help="Open an existing worktree with either client")
     resume.add_argument("id")
     resume.add_argument("--client", choices=CLIENTS)
+    sub.add_parser("heartbeat").add_argument("--max-age", type=int, default=180)
+    metrics = sub.add_parser("measure")
+    metrics.add_argument("--expected", type=Path)
+    metrics.add_argument("--reviews", type=Path)
+    metrics.add_argument("--anchor")
     output = sub.add_parser("finish")
     output.add_argument("id")
     output.add_argument("--approve", metavar="COMMIT")
@@ -768,15 +891,23 @@ def main():
         if ROOT.stat().st_uid != os.getuid() or ROOT.stat().st_mode & 0o077:
             raise ValueError("Use a dedicated private state directory with mode 0700")
         if args.action == "guard":
-            return hook({name.strip().casefold() for name in args.deny_tool})
+            tools = args.deny_tool + policy().get("deny_tools", [])
+            return hook({name.strip().casefold() for name in tools})
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         if args.action != "guard":
             raise
         print("Agent Control could not authorize this tool request", file=sys.stderr)
         return 2
     action = args.action
+    if action == "heartbeat":
+        result = heartbeat(args.max_age)
+        print(json.dumps(result))
+        return int(result["status"] != "healthy")
+    if action == "measure":
+        return measure(args)
     if action == "watch":
-        return watch(args)
+        with lock(ROOT / "watch.lock"):
+            return watch(args)
     if action == "audit":
         report = health([], args.expect_hooks, args.anchor)
         print(json.dumps(report))

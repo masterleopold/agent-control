@@ -311,6 +311,10 @@ Path('done').touch()
             guarded(allowed)
             state.write_text(json.dumps(dict(json.loads(original), phase="running")))
             guarded(event)
+            cfg = self.state / "policy.json"
+            cfg.write_text('{"deny_tools":["read"]}')
+            guarded(allowed)
+            cfg.unlink()
             self.cli("guard", data=json.dumps(allowed))
             self.cli("hook", data=json.dumps(dict(allowed, hook_event_name="PostToolUse")))
             self.cli("pause")
@@ -323,6 +327,79 @@ Path('done').touch()
         state.write_text(original)
         self.assertNotIn("private", (self.state / "audit.jsonl").read_text())
         self.assertEqual(json.loads(self.cli("doctor"))["gaps"], 0)
+
+    def test_policy_anchor_file_and_additive_paths(self):
+        key, work = self.start()
+        anchor = self.base / "trusted"
+        anchor.write_text(json.loads(self.cli("audit"))["anchor"] + "\n")
+        cfg = self.state / "policy.json"
+        cfg.write_text(json.dumps(dict(anchor_file=str(anchor), protected_dirs=["カ\u3099ード"])))
+        (work / "ガード").mkdir()
+        (work / "ガード/sample").write_text("fixture")
+        self.commit(work, "ガード/sample")
+        self.assertIn("Protected path", self.cli("finish", key, fail=True))
+        tip = self.git(work, "rev-parse", "HEAD").decode().strip()
+        self.assertTrue(json.loads(self.cli("audit"))["external_anchor"])
+        anchor.write_text("bad")
+        self.cli("finish", key, "--approve", tip, fail=True)
+        self.cli("watch", "--count", "1", fail=True)
+        anchor.unlink()
+        self.cli("audit", fail=True)
+        cfg.write_text('{"require_check": false, "require_check": true}')
+        self.cli("start", fail=True)
+        self.cli("start", "--require-check", "--launch", fail=True)
+        self.cli("resume", key, fail=True)
+        cfg.write_text('{"protected_dirs": ["../unsafe"]}')
+        self.cli("start", fail=True)
+        cfg.write_text('{"require_check": true}')
+        self.cli("finish", key, "--approve", tip, fail=True)
+
+    def test_measurement_requires_independent_evidence(self):
+        import hashlib
+        key, _ = self.start()
+        self.env["AGENT_CONTROL_SESSION"] = key
+        self.cli("hook", data=json.dumps(dict(hook_event_name="PreToolUse", call_id="example")))
+        self.cli("guard", data=json.dumps(dict(hook_event_name="PreToolUse", tool_name="Write",
+                                              call_id="blocked")), fail=True)
+        report = json.loads(self.cli("measure"))
+        self.assertIsNone(report["missing_fraction"])
+        self.assertIsNone(report["false_fraction_of_reviewed"])
+        self.assertEqual(report["pending"], 1)
+        expected = self.base / "expected.json"
+        expected.write_text(json.dumps([key + ":" + hashlib.sha256(v.encode()).hexdigest()[:24]
+                                        for v in ("example", "missing")]))
+        reviews = self.base / "labels.json"
+        reviews.write_text(json.dumps({next(iter(report["flags"])): "false_positive"}))
+        result = json.loads(self.cli("measure", "--expected", expected, "--reviews", reviews))
+        self.assertEqual((result["missing_fraction"], result["false_fraction_of_reviewed"]), (0.5, 1))
+        reviews.write_text('{"stale":"confirmed"}')
+        self.cli("measure", "--reviews", reviews, fail=True)
+
+    def test_heartbeat_detects_stale_and_stopped_monitor(self):
+        self.start()
+        self.cli("heartbeat", fail=True)
+        with subprocess.Popen([sys.executable, CLI, "watch", "--interval", "60"], cwd=self.repo,
+                              env=self.env, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                pulse = self.state / "watch.json"
+                for _ in range(150):
+                    if pulse.exists() and "sample" in pulse.read_text():
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(json.loads(self.cli("heartbeat"))["status"], "healthy")
+                self.cli("watch", "--count", "1", fail=True)
+                data = json.loads(pulse.read_text())
+                pulse.write_text(json.dumps(dict(data, ts=float("nan"))))
+                self.cli("heartbeat", fail=True)
+                data["ts"] -= 240
+                pulse.write_text(json.dumps(data))
+                self.cli("heartbeat", fail=True)
+                data["ts"] += 240
+                pulse.write_text(json.dumps(data))
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+        self.cli("heartbeat", fail=True)
 
     def test_path_validation(self):
         self.cli("status", "../outside", fail=True)

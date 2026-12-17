@@ -8,7 +8,7 @@ What happens when a coding agent makes a mistake? Agent Control helps you check 
 
 The local CLI works with Codex and Claude Code. You can use it with a single agent or several. Git worktrees keep edits separate and a human decides what to merge.
 
-**Preview · 0.3.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
+**Preview · 0.4.0** · macOS · Python 3.11+ · Git 2.31+ · standard library only
 
 This independent CLI shares a name with [agentcontrol/agent-control](https://github.com/agentcontrol/agent-control). This preview uses the local installer below and has no published package.
 
@@ -86,6 +86,46 @@ Start with a trusted store containing at least one event. Run `"$AC" audit` and 
 - `watch` runs a separate audit process per sample and writes one JSON line to stdout, including issues and the last accepted anchor. Watch keeps that anchor in memory across probes. A failed probe leaves it in place. Without an initial anchor, trust begins at the first valid log. Preserve a reviewed anchor separately across restarts.
 - Omit `--count` for continuous foreground monitoring until Ctrl-C. Bounded runs exit nonzero if any sample reports issues. Set `--expect-hooks` only when hooks should be present. A pending call may be in progress. A quiet monitor is not proof of success. Check for missing samples from an independent supervisor.
 - Only `doctor` adds session and worktree diagnostics. The dashboard reports a static result. Inspect the integrity field even if HTML generation succeeds.
+
+## Configure a local policy
+
+The optional `policy.json` lives directly in the private Agent Control state directory. Keep it outside project checkouts. It is a local configuration file and cannot authenticate an approver. Start with the keys you need. This example assumes you have already saved a trusted anchor.
+
+```json
+{
+  "protected_dirs": ["src/customer-data", "infra"],
+  "deny_tools": ["ExampleTool"],
+  "require_check": true,
+  "anchor_file": "/Volumes/Trusted/agent-control.anchor"
+}
+```
+
+- `protected_dirs` adds root-relative directory names to the built-in handoff rules. Omit leading and trailing slashes. `deny_tools` adds exact names to the optional guard. Neither list removes existing protections.
+- `require_check` applies to handoff and is retained by newly created sessions even after the policy changes. Project checks and explicit commit approval remain separate steps.
+- `anchor_file` points to an existing, account-owned regular file outside the store containing one trusted anchor. No links or multiple hard links. Mount a protected copy read-only. Audit, doctor, dashboard, measure, watch probes and finish check the file automatically. A supplied `--anchor` is checked in addition. Missing or mismatched evidence prevents handoff. The CLI never uploads or rotates this file. Omit the key if you have no trusted anchor yet.
+- Keep an independent copy of the policy. A missing policy selects the built-in defaults. Anyone controlling this account can remove the file.
+
+## Check whether monitoring is alive
+
+Start `"$AC" watch --interval 60` in a separate terminal. From an independent process using the same store run `"$AC" heartbeat --max-age 180`. Only a held monitor lock and a recent successful sample return zero. Stopped, stale, unreadable or alerting monitors return nonzero. Choose a threshold longer than the interval plus the probe timeout and scheduling delay. The dashboard uses 180 seconds. Only one monitor can run per store. A bounded watch reports stopped after exiting, even if its last sample passed. No scheduler is installed.
+
+## Measure coverage and review decisions
+
+Run `"$AC" measure` to list local denials and protected-path blocks. To assess recording coverage, supply an independent inventory of expected client calls. Do not derive this inventory from the audit log being evaluated.
+
+```sh
+"$AC" measure --expected expected.json --reviews reviews.json
+```
+
+Both inputs are optional account-owned files. The output covers the current log. Use stable session IDs and unique call IDs within each session.
+
+- `expected.json` is a JSON array of unique strings such as `["0123456789ab:0123456789abcdef01234567"]`. Each value combines a session ID with the first 24 lowercase hex characters of SHA-256 over the UTF-8 call ID. A matching pre-tool event or explicit tool denial counts as recorded. A missing post event is assessed separately by `audit`. The missing fraction is missing expected calls divided by supplied calls.
+- `reviews.json` maps the exact keys under `flags` to `"confirmed"` or `"false_positive"`. Each key binds a line number and the digest of that event. Unknown keys are rejected. The false fraction counts false alerts among reviewed alerts only. Pending decisions are shown separately. This cannot estimate the proportion of all safe actions that would trigger an alert.
+- A missing denominator yields JSON `null`. The tool never approves changes or relaxes controls based on these figures.
+
+## Local checks and pull request review
+
+A local handoff produces a branch. It does not merge a pull request or establish the identity of a reviewer. Keep required tests and human review rules on the remote. For teams evaluating [Claude Approvals](https://code.claude.com/docs/en/approvals), decide separately which changes require a reviewer other than the author. Agent Control does not enable that service, install a GitHub App or modify repository rules.
 
 ## Protect handoff and tool execution
 

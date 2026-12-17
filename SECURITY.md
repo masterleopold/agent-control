@@ -20,6 +20,8 @@ Store trusted anchors outside the client account. For example, a separate operat
 
 Guard requires a client that blocks on hook failures. Test missing IDs, unavailable executables and timeouts in that client. The CLI cannot enforce client behavior. Handoff rules apply to visible Git history in a trusted repository. File names alone cannot identify every secret or risky operation. Review actual changes and retain a separate authorization boundary for publishing.
 
+Local policy, review labels, the watch lock and heartbeat are all under the same account. A heartbeat confirms recent monitor activity only. Check it from an independently scheduled process and alert on missing checks. The optional anchor file must be protected separately from both the log and the policy. Check its age and provenance before trusting it. A stale anchor cannot attest to changes after its recorded prefix.
+
 ## Report a vulnerability
 
 [Report a vulnerability privately on GitHub](https://github.com/masterleopold/agent-control/security/advisories/new). Please keep security reports out of public issues and pull requests.
